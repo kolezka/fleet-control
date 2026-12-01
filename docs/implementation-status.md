@@ -2,6 +2,17 @@
 
 Recorded 2026-11-09. This is a source-scoped status report for the local Fleet Control prototype, not an inventory of unrelated services on the machine.
 
+## Agent mesh phases 1-4 (2026-12-01, worktree branch `dsh-34ce09a5-ec65`, not merged, not released)
+
+Spec: [agent mesh design](superpowers/specs/2026-11-30-agent-mesh-design.md). Each phase has offline tests and string mutations in `scripts/mutate-swarm.ts` (123 mutations killed, sources restored byte for byte). The reviews were done by fresh Claude agents reading source. They are not cross-family reviews, because Codex was not logged in.
+
+- Phase 1, swarm rules (`src/domain/swarm.ts`): runs, work units, leases with epochs, coordinator lease, budgets and gates. Has no I/O.
+- Phase 2, swarm runs on the host service: SQLite store, use cases and MCP `swarm_*` tools. One paid real-agent smoke run passed (`scripts/swarm-agent-smoke.ts`, opt-in `SWARM_AGENT_SMOKE=1`). It used 1 coordinator, 3 workers and 1 reviewer, all Claude Sonnet, on a local fixture repo. It cost 1.13 USD. All three units were integrated and the run was approved, with no ownership violations. An independent `unittest` run passed.
+- Phase 3, swarm runs in the supervisor panel: read-only list and run view, plus gate answers from the page. Each answer is bound to the run state and revision, and Stop/Approve require typing the run id. The gateway forwards the routes. Checked in a browser against a loopback fixture at 1440×900 and 390×844. Not checked against a deployed host.
+- Phase 4, signed membership and capability gossip: Ed25519 host keys, a membership signed by the operator key, and capability descriptors that each host signs for itself (60 s TTL; a missing or expired descriptor shows as unknown). Hosts pull snapshots from each other, and `FLEET_CONTROL_MESH_SEEDS` lets a host with an empty database learn the membership. It is off unless `FLEET_CONTROL_MESH_NAME`, `_KEY` and `_OPERATOR_KEY` are set. `FLEET_CONTROL_PEERS` still drives the page links; the membership does not replace them yet.
+  - Two-host check on 2026-12-01: scratch nodes (`scripts/mesh-node.ts`, port 4890) ran on this Mac (tailnet 100.64.0.6) and on .15 (100.64.0.5), with a test operator key. The installed services on both hosts were not touched. Results: membership v2 posted only to ws4 reached ws15 by pull; replaying v1 got 409 stale; killing ws15 made it unknown on ws4 within 70 s; restarting ws15 with an empty database and a seed made both hosts live again within 20 s.
+- Not done: phase 5 (signed hash-chained logs, replication), phase 6 (mesh-wide leases without central, kill drills), and the first real run on spiderfoottoe. Known gaps: a failed review cannot send work back for fixes (`review_failed` returns the run to integrating, with no way back to running), and refused page answers are not logged.
+
 ## Terminal Studio product workspace (2026-11-26, branch `terminal-studio-product`, not deployed)
 
 The gateway home page opens a project Dashboard. Workspaces, Tasks, Decisions and Activity use project and task identifiers reported by runs and requests; sharing a workstation does not assign a request to a project. The machine overview links to project tasks without offering an approval button. The rail groups machines by their configured group; machines without a group appear under Ungrouped. Fleet and Terminals remain cross-project views. Existing host enrollment and configuration use their gateway capability checks.
