@@ -1,6 +1,6 @@
 // Host service. Requires FLEET_CONF. Loopback without auth by default; set FLEET_CONTROL_HOST
 // to another address only together with FLEET_CONTROL_TOKENS (see docs/installation.md).
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { agentSettingsFromEnv, fileRootsFromEnv, portFromEnv, reloadTokensOnHangup, serveOptionsFromEnv, tailnetOptionsFromEnv } from "./src/config.ts";
@@ -19,6 +19,10 @@ import { serve, ViewerSlots } from "./src/server.ts";
 import { Store } from "./src/data/store.ts";
 import { SwarmStore } from "./src/data/swarm.ts";
 import { swarmUseCases } from "./src/application/swarm.ts";
+import { MeshStore } from "./src/data/mesh.ts";
+import { loadOrCreateHostKey } from "./src/data/host-key.ts";
+import { meshUseCases } from "./src/application/mesh.ts";
+import { meshSettingsFromEnv } from "./src/mesh-config.ts";
 import { Leases } from "./src/data/leases.ts";
 import { leaseUseCases } from "./src/application/leases.ts";
 import { findTmux, fleetSocket, tmuxLeaseTerminal } from "./src/fleet/lease-terminal.ts";
@@ -193,6 +197,38 @@ const updates = admin && options.auth ? updatesSetup() : null;
 const watchdogService = admin ? new WatchdogService({ manager: managerOf(process.platform, process.env), home: homedir(), uid: process.getuid?.() ?? 0, bash: await findBash(), path: process.env.PATH ?? "/usr/bin:/bin", tmuxBin: findTmux() }) : null;
 const agentStore = agentSettings ? new Agents(store.db) : null;
 const leaseStore = input ? new Leases(store.db) : null;
+// Mesh (spec 5.1, 5.2): signed membership from the operator key, signed descriptors per host, pulled every few seconds.
+// Off unless FLEET_CONTROL_MESH_NAME, _KEY and _OPERATOR_KEY are set. Peers are read, never trusted: each document is checked.
+const meshSetup = () => {
+  let settings;
+  try { settings = meshSettingsFromEnv(process.env); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
+  if (!settings) return undefined;
+  const signer = loadOrCreateHostKey(settings.keyFile);
+  const peerToken = settings.peerTokenFile ? readFileSync(settings.peerTokenFile, "utf8").trim() : null;
+  const mesh = meshUseCases({
+    store: new MeshStore(store.db),
+    operatorKey: settings.operatorKey,
+    self: { name: settings.name, signer },
+    describe: () => ({ harnesses: settings.harnesses, models: settings.models, maxAgents: settings.maxAgents, runningAgents: (agentStore?.list() ?? []).filter((a) => keepsFleetRow(a.state)).length }),
+    fetchSnapshot: async (url) => {
+      const res = await fetch(url, { headers: peerToken ? { authorization: `Bearer ${peerToken}` } : {}, signal: AbortSignal.timeout(5000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    },
+  });
+  console.log(`mesh on as ${settings.name}, host key ${signer.publicKey}`);
+  const round = async () => {
+    try { mesh.publishSelf(); } catch (e) { console.warn(`mesh publish: ${e instanceof Error ? e.message : String(e)}`); }
+    for (const p of await mesh.gossipOnce()) {
+      if (!p.ok) console.warn(`mesh pull ${p.host}: ${p.error}`);
+      for (const r of p.refused) if (r.kind !== "stale") console.warn(`mesh pull ${p.host}: refused ${r.what}: ${r.message}`);
+    }
+  };
+  void round();
+  setInterval(() => void round(), settings.gossipSeconds * 1000).unref();
+  return mesh;
+};
+const mesh = meshSetup();
 // Move fleet: needs the updater (it restarts the service) and the settings file (it keeps the new fleet.conf).
 const move = admin && updates
   ? {
@@ -212,7 +248,7 @@ const deps = {
   store,
   observer,
   terminal: { fleetBin, confPath },
-  control: { commands, deliverer, requests: new Requests(store.db), swarm },
+  control: { commands, deliverer, requests: new Requests(store.db), swarm, mesh },
   input,
   admin,
   // With fleet administration on, an operator also lists, rotates and revokes tokens from the page.

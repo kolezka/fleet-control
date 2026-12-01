@@ -14,6 +14,7 @@ import { handleMcp, type ControlDeps } from "./mcp.ts";
 import { RequestError } from "./domain/requests.ts";
 import { RoleError, requirePermission } from "./domain/roles.ts";
 import { SwarmError } from "./domain/swarm.ts";
+import { MeshError } from "./domain/mesh.ts";
 import { AgentError } from "./domain/agents.ts";
 import { agentUseCases, type AgentDeps } from "./application/agents.ts";
 import type { LeaseUseCases } from "./application/leases.ts";
@@ -111,6 +112,8 @@ function swarmError(e: unknown): Response {
   if (e instanceof SwarmError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: swarmStatus[e.kind] });
   return commandError(e);
 }
+const meshStatus: Record<MeshError["kind"], number> = { invalid: 400, signature: 400, stale: 409, forbidden: 403 };
+const noMesh = () => Response.json({ error: { kind: "unavailable", message: "mesh not configured on this host" } }, { status: 503 });
 const noSwarm = () => Response.json({ error: { kind: "unavailable", message: "swarm runs not configured" } }, { status: 503 });
 const noControl = () => Response.json({ error: { kind: "unavailable", message: "command queue not configured" } }, { status: 503 });
 
@@ -128,7 +131,7 @@ function sameOrigin(req: Request): boolean {
   return origin !== null && origin === new URL(req.url).origin;
 }
 
-type Routes = "/api/hosts" | "/" | "/login" | "/api/login" | "/logout" | "/api/whoami" | "/api/sessions" | "/api/sessions/:name/screen" | "/api/sessions/:name/terminal" | "/api/terminal" | "/api/commands" | "/api/commands/:id" | "/api/requests" | "/api/requests/:id/resolve" | "/api/swarm/runs" | "/api/swarm/runs/:id" | "/api/swarm/runs/:id/gate" | "/api/agents" | "/api/agents/:name/stop" | "/api/sessions/:name/lease" | "/api/leases" | "/api/fleet/conf" | "/api/fleet/logs" | "/api/sessions/:name/restart" | "/api/fleet/sessions" | "/api/sessions/:name/start" | "/api/tokens" | "/api/tokens/:name/rotate" | "/api/tokens/:name/revoke" | "/api/token/replace" | "/api/token/revoke" | "/api/settings" | "/api/service" | "/api/service/restart" | "/api/service/update" | "/api/watchdog" | "/api/fleet/move" | "/api/files" | "/api/infra" | "/api/infra/renew" | "/api/infra/services/:name/restart" | "/mcp";
+type Routes = "/api/hosts" | "/" | "/login" | "/api/login" | "/logout" | "/api/whoami" | "/api/sessions" | "/api/sessions/:name/screen" | "/api/sessions/:name/terminal" | "/api/terminal" | "/api/commands" | "/api/commands/:id" | "/api/requests" | "/api/requests/:id/resolve" | "/api/swarm/runs" | "/api/swarm/runs/:id" | "/api/swarm/runs/:id/gate" | "/api/mesh/snapshot" | "/api/mesh/status" | "/api/mesh/membership" | "/api/agents" | "/api/agents/:name/stop" | "/api/sessions/:name/lease" | "/api/leases" | "/api/fleet/conf" | "/api/fleet/logs" | "/api/sessions/:name/restart" | "/api/fleet/sessions" | "/api/sessions/:name/start" | "/api/tokens" | "/api/tokens/:name/rotate" | "/api/tokens/:name/revoke" | "/api/token/replace" | "/api/token/revoke" | "/api/settings" | "/api/service" | "/api/service/restart" | "/api/service/update" | "/api/watchdog" | "/api/fleet/move" | "/api/files" | "/api/infra" | "/api/infra/renew" | "/api/infra/services/:name/restart" | "/mcp";
 
 export type Peer = { name: string; url: string };
 
@@ -388,6 +391,32 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
           } catch (e) {
             if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
             return swarmError(e);
+          }
+        }),
+      },
+      // Mesh documents. Every one is signed and checked again by whoever receives it, so reading them needs only a sign-in.
+      "/api/mesh/snapshot": {
+        GET: guard(() => (control?.mesh ? Response.json(control.mesh.snapshot(), { headers: { "cache-control": "no-store" } }) : noMesh())),
+      },
+      "/api/mesh/status": {
+        GET: guard(() => (control?.mesh ? Response.json(control.mesh.status(), { headers: { "cache-control": "no-store" } }) : noMesh())),
+      },
+      // A new membership: an operator token to deliver it, and the operator key's signature for it to count.
+      "/api/mesh/membership": {
+        POST: guard(async (req, _s, who) => {
+          const mesh = control?.mesh;
+          if (!mesh) return noMesh();
+          if (!originAllowed(req)) return forbidden();
+          try {
+            requirePermission(who ?? undefined, "answer");
+            const r = mesh.receive([await req.json()]);
+            const refused = r.refused[0];
+            if (refused) return Response.json({ error: { kind: refused.kind, message: refused.message } }, { status: refused.kind === "error" ? 500 : meshStatus[refused.kind] });
+            return Response.json({ accepted: r.accepted, status: mesh.status() });
+          } catch (e) {
+            if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
+            if (e instanceof MeshError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: meshStatus[e.kind] });
+            return commandError(e);
           }
         }),
       },

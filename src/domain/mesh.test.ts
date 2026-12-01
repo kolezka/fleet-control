@@ -1,0 +1,67 @@
+import { expect, test } from "bun:test";
+import { acceptCapability, acceptMembership, canonicalJson, hostStatuses, MeshError, parseMembership, pruneToMembers, type Capability, type Membership } from "./mesh.ts";
+
+const key = (c: string) => c.repeat(43);
+const OP = key("o"), A = key("a"), B = key("b");
+const now = new Date("2026-12-01T10:00:00.000Z");
+const iso = (s: number) => new Date(now.getTime() + s * 1000).toISOString();
+const members = (version = 1, hosts = [{ name: "ws4", key: A, url: "https://192.168.50.4:8443/x" }, { name: "ws15", key: B, url: "http://192.168.50.15:8080" }]) =>
+  ({ kind: "membership", version, issuedAt: iso(0), hosts });
+const cap = (over: Partial<Capability> = {}): Capability => ({ kind: "capability", host: "ws4", seq: 1, issuedAt: iso(0), expiresAt: iso(60), harnesses: ["claude"], models: ["sonnet"], maxAgents: 3, runningAgents: 0, ...over });
+const kind = (f: () => unknown) => { try { f(); return "ok"; } catch (e) { return e instanceof MeshError ? e.kind : String(e); } };
+
+test("canonical JSON sorts keys at every level and refuses values without a JSON form", () => {
+  expect(canonicalJson({ b: 1, a: { d: [2, { y: 1, x: 0 }], c: null } })).toBe('{"a":{"c":null,"d":[2,{"x":0,"y":1}]},"b":1}');
+  expect(canonicalJson({ a: undefined, b: 1 })).toBe('{"b":1}');
+  expect(kind(() => canonicalJson({ a: NaN }))).toBe("invalid");
+  expect(kind(() => canonicalJson([undefined]))).toBe("invalid");
+});
+
+test("membership parsing normalises urls and refuses repeats, bad keys and credentials in urls", () => {
+  const m = parseMembership(members());
+  expect(m.hosts.map((h) => h.url)).toEqual(["https://192.168.50.4:8443/", "http://192.168.50.15:8080/"]);
+  expect(kind(() => parseMembership(members(1, [{ name: "a", key: A, url: "http://x" }, { name: "a", key: B, url: "http://y" }])))).toBe("invalid");
+  expect(kind(() => parseMembership(members(1, [{ name: "a", key: A, url: "http://x" }, { name: "b", key: A, url: "http://y" }])))).toBe("invalid");
+  expect(kind(() => parseMembership(members(1, [{ name: "a", key: "short", url: "http://x" }])))).toBe("invalid");
+  expect(kind(() => parseMembership(members(1, [{ name: "a", key: A, url: "http://u:p@x" }])))).toBe("invalid");
+  expect(kind(() => parseMembership(members(1, [{ name: "a", key: A, url: "file:///etc" }])))).toBe("invalid");
+  expect(kind(() => parseMembership(members(0)))).toBe("invalid");
+  expect(kind(() => parseMembership(members(1, [])))).toBe("invalid");
+  expect(kind(() => parseMembership({ ...members(), issuedAt: "yesterday" }))).toBe("invalid");
+});
+
+test("only the operator key issues membership, and only a newer version replaces it", () => {
+  expect(kind(() => acceptMembership(null, { body: members(), signer: A, sig: "" }, OP))).toBe("forbidden");
+  const m1 = acceptMembership(null, { body: members(1), signer: OP, sig: "" }, OP);
+  expect(kind(() => acceptMembership(m1, { body: members(1), signer: OP, sig: "" }, OP))).toBe("stale");
+  expect(acceptMembership(m1, { body: members(2), signer: OP, sig: "" }, OP).version).toBe(2);
+});
+
+test("a host speaks only for itself, within a bounded lifetime, with increasing seq", () => {
+  const m = parseMembership(members());
+  const ok = (c: Capability, signer = A, held?: Capability) => kind(() => acceptCapability(m, held, { body: c, signer, sig: "" }, now));
+  expect(ok(cap())).toBe("ok");
+  expect(kind(() => acceptCapability(null, undefined, { body: cap(), signer: A, sig: "" }, now))).toBe("forbidden");
+  expect(ok(cap(), B)).toBe("forbidden");
+  expect(ok(cap({ host: "ws9" }))).toBe("forbidden");
+  expect(ok(cap({ expiresAt: iso(0) }))).toBe("invalid");
+  expect(ok(cap({ expiresAt: iso(301) }))).toBe("invalid");
+  expect(ok(cap({ expiresAt: iso(300) }))).toBe("ok");
+  expect(ok(cap({ issuedAt: iso(31), expiresAt: iso(60) }))).toBe("invalid");
+  expect(ok(cap({ issuedAt: iso(30), expiresAt: iso(60) }))).toBe("ok");
+  expect(ok(cap({ issuedAt: iso(-120), expiresAt: iso(-60) }))).toBe("stale");
+  expect(ok(cap({ seq: 2 }), A, cap({ seq: 2 }))).toBe("stale");
+  expect(ok(cap({ seq: 3 }), A, cap({ seq: 2 }))).toBe("ok");
+  expect(ok(cap({ maxAgents: 1001 }))).toBe("invalid");
+  expect(ok(cap({ models: [""] }))).toBe("invalid");
+});
+
+test("a missing or lapsed descriptor is unknown, and removed hosts' descriptors are dropped", () => {
+  const m: Membership = parseMembership(members());
+  const held = new Map([["ws4", cap()], ["gone", cap({ host: "gone" })]]);
+  expect(hostStatuses(m, held, now).map((h) => [h.name, h.status])).toEqual([["ws4", "live"], ["ws15", "unknown"]]);
+  const later = new Date(now.getTime() + 60_000);
+  expect(hostStatuses(m, held, later)[0]).toMatchObject({ status: "unknown", reason: `descriptor expired at ${iso(60)}` });
+  expect([...pruneToMembers(m, held).keys()]).toEqual(["ws4"]);
+  expect(hostStatuses(null, held, now)).toEqual([]);
+});

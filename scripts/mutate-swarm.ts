@@ -112,7 +112,7 @@ const targets: Target[] = [
     file: "src/server.ts",
     test: "src/swarm-http-offline.test.ts",
     mutations: [
-      ["gate without answer permission", "requirePermission(who ?? undefined, \"answer\");", ""],
+      ["gate without answer permission", "requirePermission(who ?? undefined, \"answer\");\n            const body: unknown", "const body: unknown"],
       ["gate from a foreign origin", "if (!swarm) return noSwarm();\n          if (!originAllowed(req) || req.headers.get(\"origin\") === null) return forbidden();", "if (!swarm) return noSwarm();\n          if (req.headers.get(\"origin\") === null) return forbidden();"],
       ["gate without any origin", "if (!swarm) return noSwarm();\n          if (!originAllowed(req) || req.headers.get(\"origin\") === null) return forbidden();", "if (!swarm) return noSwarm();\n          if (!originAllowed(req)) return forbidden();"],
       ["gate without expected revision", "typeof b.expectedRevision !== \"number\") return", "false) return"],
@@ -138,6 +138,51 @@ const targets: Target[] = [
       ["confirm needs no typing", "armMatches(arm, runId, move, revision) && arm!.text === runId;", "armMatches(arm, runId, move, revision);"],
       ["arm kept across changes", "arm && run && arm.runId === run.id && arm.revision === run.revision ? arm : null;", "arm;"],
       ["revision optional", "!str(x.state) || !num(x.revision) ||", "!str(x.state) ||"],
+    ],
+  },
+  {
+    file: "src/domain/mesh.ts",
+    test: "src/domain/mesh.test.ts",
+    mutations: [
+      ["membership from any key", "if (signed.signer !== operatorKey) throw", "if (false) throw"],
+      ["membership may go backwards", "if (current && next.version <= current.version) throw", "if (false) throw"],
+      ["descriptor for another host", "if (member.key !== signed.signer) throw", "if (false) throw"],
+      ["descriptor from a non-member", "if (!member) throw new MeshError(\"forbidden\", `${c.host} is not a member`);", ""],
+      ["descriptor replay", "if (held && c.seq <= held.seq) throw", "if (false) throw"],
+      ["lapsed descriptor still live", "if (Date.parse(c.expiresAt) <= now.getTime()) return { name: h.name, url: h.url, status: \"unknown\"", "if (false) return { name: h.name, url: h.url, status: \"unknown\""],
+    ],
+  },
+  {
+    file: "src/data/host-key.ts",
+    test: "src/data/host-key.test.ts",
+    mutations: [
+      ["signature not checked", "if (!verify(null, bytes, pub, Buffer.from(d.sig, \"base64url\"))) throw", "if (false) throw"],
+      ["readable key accepted", "if (mode & 0o077) throw", "if (false) throw"],
+      ["key created world readable", "writeFileSync(path, newKeyPem(), { mode: 0o600, flag: \"wx\" });", "writeFileSync(path, newKeyPem(), { mode: 0o644, flag: \"wx\" });"],
+    ],
+  },
+  {
+    file: "src/data/mesh.ts",
+    test: "src/application/mesh.test.ts",
+    mutations: [
+      ["removed host keeps descriptor", "this.db.query(`DELETE FROM mesh_capabilities WHERE host NOT IN", "if (0) this.db.query(`DELETE FROM mesh_capabilities WHERE host NOT IN"],
+    ],
+  },
+  {
+    file: "src/application/mesh.ts",
+    test: "src/application/mesh.test.ts",
+    mutations: [
+      ["publish under a rotated key", "if (me.key !== self.signer.publicKey) throw", "if (false) throw"],
+      ["snapshot relays lapsed descriptors", "store.capabilities().filter((c) => Date.parse(c.body.expiresAt) > t)", "store.capabilities()"],
+      ["peer failure is fatal", "return { host: h.name, ok: false, error: e instanceof Error ? e.message : String(e), accepted: [], refused: [] };", "throw e;"],
+    ],
+  },
+  {
+    file: "src/server.ts",
+    test: "src/mesh-http-offline.test.ts",
+    mutations: [
+      ["membership with any token", "requirePermission(who ?? undefined, \"answer\");\n            const r = mesh.receive", "const r = mesh.receive"],
+      ["membership from a foreign origin", "if (!mesh) return noMesh();\n          if (!originAllowed(req)) return forbidden();", "if (!mesh) return noMesh();"],
     ],
   },
 ];
