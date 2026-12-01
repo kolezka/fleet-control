@@ -52,6 +52,38 @@ export type GateDecision = { kind: "gate"; host: string; runId: string; move: st
 export const MAX_GATE_LIFETIME_SECONDS = 24 * 3600;
 const isoTime = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString() === v;
 
+// An operator decision to move a run from a host that is gone to this host. It names the entry in the old
+// host's chain the operator accepts as that host's last word on the run (seq and hash), so later writes the
+// old host may have made are visibly not carried over.
+export type RehomeDecision = { kind: "rehome"; runId: string; from: string; to: string; fromSeq: number; fromHash: string; issuedAt: string; expiresAt: string; note: string };
+
+export function parseRehome(signed: Signed<unknown>, operatorKey: string): RehomeDecision {
+  if (signed.signer !== operatorKey) throw new MeshError("forbidden", "rehome decision is not signed by the operator key");
+  const g = signed.body as Record<string, unknown> | null;
+  if (!g || typeof g !== "object" || g.kind !== "rehome") throw new MeshError("invalid", "not a rehome decision");
+  const extra = Object.keys(g).filter((k) => !["kind", "runId", "from", "to", "fromSeq", "fromHash", "issuedAt", "expiresAt", "note"].includes(k));
+  if (extra.length) throw new MeshError("invalid", `rehome decision has unknown fields: ${extra.join(", ")}`);
+  if (typeof g.runId !== "string" || !/^[A-Za-z0-9._-]{1,80}$/.test(g.runId)) throw new MeshError("invalid", "rehome runId is not valid");
+  if (typeof g.from !== "string" || !NAME.test(g.from) || typeof g.to !== "string" || !NAME.test(g.to)) throw new MeshError("invalid", "rehome from and to must be host names");
+  if (g.from === g.to) throw new MeshError("invalid", "rehome from and to are the same host");
+  if (typeof g.fromSeq !== "number" || !Number.isSafeInteger(g.fromSeq) || g.fromSeq < 1 || g.fromSeq > MAX_ENTRY_SEQ) throw new MeshError("invalid", "rehome fromSeq must be a positive integer");
+  if (typeof g.fromHash !== "string" || !HASH.test(g.fromHash)) throw new MeshError("invalid", "rehome fromHash must be a sha256 hex");
+  if (!isoTime(g.issuedAt) || !isoTime(g.expiresAt)) throw new MeshError("invalid", "rehome issuedAt and expiresAt must be ISO times");
+  if (typeof g.note !== "string" || g.note.length > 2000) throw new MeshError("invalid", "rehome note must be a string up to 2000 characters");
+  const life = (Date.parse(g.expiresAt) - Date.parse(g.issuedAt)) / 1000;
+  if (life <= 0 || life > MAX_GATE_LIFETIME_SECONDS) throw new MeshError("invalid", `rehome decision must expire within ${MAX_GATE_LIFETIME_SECONDS} seconds of issue`);
+  return { kind: "rehome", runId: g.runId, from: g.from, to: g.to, fromSeq: g.fromSeq, fromHash: g.fromHash, issuedAt: g.issuedAt, expiresAt: g.expiresAt, note: g.note };
+}
+
+// Checks a rehome decision presented to the host it moves the run to: for this host, not expired, not future.
+export function acceptRehome(signed: Signed<unknown>, operatorKey: string, host: string, now: Date): RehomeDecision {
+  const d = parseRehome(signed, operatorKey);
+  if (d.to !== host) throw new MeshError("forbidden", `rehome decision moves the run to ${d.to}, not ${host}`);
+  if (Date.parse(d.issuedAt) > now.getTime() + 30_000) throw new MeshError("stale", "rehome decision is issued in the future");
+  if (Date.parse(d.expiresAt) <= now.getTime()) throw new MeshError("stale", `rehome decision expired at ${d.expiresAt}`);
+  return d;
+}
+
 export function acceptGate(signed: Signed<unknown>, operatorKey: string, host: string, now: Date): GateDecision {
   if (signed.signer !== operatorKey) throw new MeshError("forbidden", "gate decision is not signed by the operator key");
   const g = signed.body as Record<string, unknown> | null;

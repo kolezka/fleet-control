@@ -26,6 +26,7 @@ import {
   validateLimits,
   validateUnitPlan,
   verifyUnit,
+  adoptRun,
 } from "./swarm";
 
 const T0 = new Date("2026-12-01T08:00:00Z");
@@ -460,5 +461,31 @@ describe("decomposition plan", () => {
   test("run creation checks repository URL and base commit", () => {
     expect(kind(() => newRun("r", { ...task, repository: "git@github.com:x/y" }, T0, "coord"))).toBe("invalid");
     expect(kind(() => newRun("r", { ...task, baseCommit: "abc" }, T0, "coord"))).toBe("invalid");
+  });
+});
+
+describe("taking over a run on another host", () => {
+  const unit = (id: string, state: WorkUnit["state"], runId = "r1"): WorkUnit => ({ id, runId, title: id, ownedPaths: [id], dependsOn: [], verify: "true", state, epoch: state === "offered" ? 0 : 1, lease: state === "leased" || state === "running" ? { holder: "w1", incarnation: "i1", epoch: 1, expiresAt: T0.toISOString() } : null, fixRounds: 0, branch: null, commit: null, verifiedCommit: null, mergeCommit: null } as WorkUnit);
+  test("the run arrives frozen without a coordinator, and leased or running units end unknown", () => {
+    const run = { ...newRun("r1", task, T0, "coord"), state: "running" as const, coordinatorEpoch: 3, coordinator: { holder: "coord", incarnation: "i1", epoch: 3, expiresAt: T0.toISOString() } };
+    const { run: r, units, ended } = adoptRun(run, [unit("a", "offered"), unit("b", "leased"), unit("c", "running"), unit("d", "submitted")], "ws4");
+    expect(r).toMatchObject({ state: "frozen", frozenFrom: "running", coordinator: null, coordinatorEpoch: 3, movedFrom: "ws4" });
+    expect(units.map((u) => [u.id, u.state, u.lease, u.epoch])).toEqual([["a", "offered", null, 0], ["b", "outcome_unknown", null, 1], ["c", "outcome_unknown", null, 1], ["d", "submitted", null, 1]]);
+    expect(ended.map((u) => u.id)).toEqual(["b", "c"]);
+    // A run already frozen keeps the state it froze from.
+    expect(adoptRun({ ...run, state: "frozen", frozenFrom: "integrating" }, [], "ws4").run.frozenFrom).toBe("integrating");
+  });
+  test("closed, already moved, or mixed snapshots are refused", () => {
+    const run = { ...newRun("r1", task, T0, "coord"), state: "running" as const };
+    expect(kind(() => adoptRun({ ...run, state: "stopped" }, [], "ws4"))).toBe("state");
+    expect(kind(() => adoptRun({ ...run, movedTo: "ws9" }, [], "ws4"))).toBe("state");
+    expect(kind(() => adoptRun(run, [unit("a", "offered", "r2")], "ws4"))).toBe("invalid");
+  });
+  test("task and plan sizes are bounded so a run fits a signed log entry", () => {
+    expect(kind(() => newRun("r1", { ...task, acceptance: Array(21).fill("x") }, T0, "coord"))).toBe("invalid");
+    expect(kind(() => newRun("r1", { ...task, title: "x".repeat(201) }, T0, "coord"))).toBe("invalid");
+    expect(kind(() => newRun("r1", { ...task, labels: ["x".repeat(65)] }, T0, "coord"))).toBe("invalid");
+    expect(kind(() => validateUnitPlan("r1", Array.from({ length: 65 }, (_, i) => ({ id: `u${i}`, title: "t", ownedPaths: [`p${i}`], dependsOn: [], verify: "true" }))))).toBe("invalid");
+    expect(kind(() => validateUnitPlan("r1", [{ id: "u1", title: "t", ownedPaths: ["p"], dependsOn: [], verify: "x".repeat(1001) }]))).toBe("invalid");
   });
 });

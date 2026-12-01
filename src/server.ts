@@ -132,7 +132,7 @@ function sameOrigin(req: Request): boolean {
   return origin !== null && origin === new URL(req.url).origin;
 }
 
-type Routes = "/api/hosts" | "/" | "/login" | "/api/login" | "/logout" | "/api/whoami" | "/api/sessions" | "/api/sessions/:name/screen" | "/api/sessions/:name/terminal" | "/api/terminal" | "/api/commands" | "/api/commands/:id" | "/api/requests" | "/api/requests/:id/resolve" | "/api/swarm/runs" | "/api/swarm/runs/:id" | "/api/swarm/runs/:id/gate" | "/api/mesh/snapshot" | "/api/mesh/status" | "/api/mesh/membership" | "/api/ledger/heads" | "/api/ledger/entries" | "/api/swarm/runs/:id/signed-gate" | "/api/agents" | "/api/agents/:name/stop" | "/api/sessions/:name/lease" | "/api/leases" | "/api/fleet/conf" | "/api/fleet/logs" | "/api/sessions/:name/restart" | "/api/fleet/sessions" | "/api/sessions/:name/start" | "/api/tokens" | "/api/tokens/:name/rotate" | "/api/tokens/:name/revoke" | "/api/token/replace" | "/api/token/revoke" | "/api/settings" | "/api/service" | "/api/service/restart" | "/api/service/update" | "/api/watchdog" | "/api/fleet/move" | "/api/files" | "/api/infra" | "/api/infra/renew" | "/api/infra/services/:name/restart" | "/mcp";
+type Routes = "/api/hosts" | "/" | "/login" | "/api/login" | "/logout" | "/api/whoami" | "/api/sessions" | "/api/sessions/:name/screen" | "/api/sessions/:name/terminal" | "/api/terminal" | "/api/commands" | "/api/commands/:id" | "/api/requests" | "/api/requests/:id/resolve" | "/api/swarm/runs" | "/api/swarm/runs/:id" | "/api/swarm/runs/:id/gate" | "/api/mesh/snapshot" | "/api/mesh/status" | "/api/mesh/membership" | "/api/ledger/heads" | "/api/ledger/entries" | "/api/swarm/runs/:id/signed-gate" | "/api/swarm/runs/:id/rehome" | "/api/agents" | "/api/agents/:name/stop" | "/api/sessions/:name/lease" | "/api/leases" | "/api/fleet/conf" | "/api/fleet/logs" | "/api/sessions/:name/restart" | "/api/fleet/sessions" | "/api/sessions/:name/start" | "/api/tokens" | "/api/tokens/:name/rotate" | "/api/tokens/:name/revoke" | "/api/token/replace" | "/api/token/revoke" | "/api/settings" | "/api/service" | "/api/service/restart" | "/api/service/update" | "/api/watchdog" | "/api/fleet/move" | "/api/files" | "/api/infra" | "/api/infra/renew" | "/api/infra/services/:name/restart" | "/mcp";
 
 export type Peer = { name: string; url: string };
 
@@ -438,6 +438,31 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
             const run = swarm.answerGate({ kind: "operator", name: `operator key ${key} via ${who?.name ?? "loopback"}` }, decision.runId, decision.move, { state: decision.expectedState, revision: decision.expectedRevision }, decision.note,
               () => { ledger.logGate(signed, `${decision.move} applied at revision ${decision.expectedRevision}`); });
             return Response.json(run);
+          } catch (e) {
+            if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
+            if (e instanceof MeshError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: meshStatus[e.kind] });
+            return swarmError(e);
+          }
+        }),
+      },
+      // Takes over a run whose host is lost, by an operator-signed decision naming the lost host's log entry to
+      // take it from. The run arrives frozen here; the operator then transfers its coordinator lease.
+      "/api/swarm/runs/:id/rehome": {
+        POST: guard(async (req, _s, who) => {
+          const swarm = control?.swarm, ledger = control?.ledger;
+          if (!swarm) return noSwarm();
+          if (!ledger) return noLedger();
+          if (!originAllowed(req)) return forbidden();
+          try {
+            requirePermission(who ?? undefined, "write");
+            const { decision, signed, run, units } = ledger.checkRehome(await req.json());
+            if (decision.runId !== req.params.id) return Response.json({ error: { kind: "invalid", message: "decision is for another run" } }, { status: 400 });
+            const why = ledger.writable();
+            if (why) return Response.json({ error: { kind: "unavailable", message: why } }, { status: 503 });
+            const key = `${signed.signer.slice(0, 8)}… sig ${signed.sig.slice(0, 8)}…`;
+            const view = swarm.adopt({ kind: "operator", name: `operator key ${key} via ${who?.name ?? "loopback"}` }, { run, units }, decision.from, decision.note,
+              () => { ledger.logRehome(signed, `run ${decision.runId} taken over from ${decision.from}#${decision.fromSeq}`); });
+            return Response.json(view);
           } catch (e) {
             if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
             if (e instanceof MeshError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: meshStatus[e.kind] });

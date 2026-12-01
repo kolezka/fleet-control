@@ -33,8 +33,8 @@ function start(name: string): Host {
   const signer = signerFromPem(newKeyPem());
   const fetchJson = snapshotFetcher(TOKENS.viewer);
   const mesh = meshUseCases({ store: new MeshStore(db), operatorKey: operatorKey.publicKey, self: { name, signer }, describe: () => ({ harnesses: [], models: [], maxAgents: 1, runningAgents: 0 }), fetchSnapshot: fetchJson });
-  const ledger = ledgerUseCases({ store: new LedgerStore(db), membership: () => mesh.membership(), operatorKey: operatorKey.publicKey, self: { name, signer }, fetchEntries: fetchJson });
   const swarm = swarmUseCases(new SwarmStore(db));
+  const ledger = ledgerUseCases({ store: new LedgerStore(db), membership: () => mesh.membership(), operatorKey: operatorKey.publicKey, self: { name, signer }, fetchEntries: fetchJson, onMovedAway: (runId, to, by) => { swarm.markMoved(runId, to, by); } });
   ledger.acceptOwnChain();
   const auth = new Auth(parseTokens(Object.entries(TOKENS).map(([role, t]) => tokenLine(`${role}-1`, t, role as "operator")).join("\n")));
   const server = serve({ fleet, store, control: { commands, deliverer: new Deliverer(commands, async () => ({ exitCode: 0, stdout: "", stderr: "" })), mesh, ledger, swarm } }, 0, { auth });
@@ -53,12 +53,13 @@ beforeAll(() => {
 afterAll(() => { for (const h of hosts) h.server.stop(true); });
 
 const op = { kind: "operator" as const, name: "test" };
+const TASK = { id: "t1", title: "t", acceptance: ["a"], repository: "https://github.com/kolezka/spiderfoottoe", baseCommit: "a".repeat(40), labels: [], limits: { maxAgents: 5, maxWallHours: 48, maxSpendUsd: 10, maxFixRounds: 1 } };
 const gate = (h: Host, token: string, doc: unknown, runId = "r1") =>
   fetch(`${h.server.url}api/swarm/runs/${runId}/signed-gate`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(doc) });
 
 test("swarm events go into the host's signed log and the other host copies them over HTTP", async () => {
   a.swarm.startIncarnation(op, "coord");
-  a.swarm.createRun(op, { runId: "r1", task: { title: "t", repository: "https://github.com/kolezka/spiderfoottoe", baseCommit: "a".repeat(40), goal: "g" }, coordinator: "coord" } as never);
+  a.swarm.createRun(op, { runId: "r1", task: TASK, coordinator: "coord" });
   const mirrored = a.ledger.mirrorSwarm((after, limit) => a.swarm.events(after, limit));
   expect(mirrored).toBeGreaterThanOrEqual(2);
   const [pull] = await b.ledger.pullOnce();
@@ -103,4 +104,63 @@ test("a gate decision counts by the operator key's signature, not by the token t
   expect((logged.body.data as { decision: { signer: string } }).decision.signer).toBe(operatorKey.publicKey);
   expect((await b.ledger.pullOnce())[0]).toMatchObject({ ok: true, refused: [] });
   expect(b.ledger.head("ws4")).toEqual(a.ledger.head("ws4"));
+});
+
+// Phase 6: the host holding a run is lost. Its log, copied by a peer, carries the run's state; an operator-signed
+// decision moves the run to the peer, frozen, and workers' leases there end unknown, never rerun. When the old
+// host comes back, it learns of the move from the peer's log and refuses every further write to its copy.
+test("a run whose host is lost is taken over by another host only by operator decision, and the old copy stops", async () => {
+  const snap = (h: Host) => (runId: string) => h.swarm.snapshot(runId);
+  const coord = a.swarm.startIncarnation(op, "coord2");
+  const w1 = a.swarm.startIncarnation(op, "w1");
+  a.swarm.createRun(op, { runId: "r6", task: TASK, coordinator: "coord2" });
+  const c = { kind: "agent" as const, role: "coordinator" as const, credential: { agent: "coord2", ...coord } };
+  const e = a.swarm.claimCoordinator(c, "r6", 600).run.coordinatorEpoch;
+  a.swarm.proposeDecomposition(c, "r6", e, [{ id: "u1", title: "one", ownedPaths: ["a"], dependsOn: [], verify: "true" }, { id: "u2", title: "two", ownedPaths: ["b"], dependsOn: [], verify: "true" }]);
+  a.swarm.answerGate(op, "r6", "approve_decomposition", { state: "awaiting_decomposition_gate", revision: a.swarm.inspect("r6").run.revision });
+  a.swarm.assign(c, "r6", "u1", e, { agent: "w1", incarnation: w1.incarnation, seconds: 600 });
+  a.ledger.mirrorSwarm((after, limit) => a.swarm.events(after, limit), 50, snap(a));
+  await b.ledger.pullOnce();
+  const head = b.ledger.head("ws4")!;
+  // ws4 is now considered lost. The operator signs a move of r6 to ws15, naming ws4's last entry ws15 holds.
+  const t = Date.now();
+  const decision = { kind: "rehome", runId: "r6", from: "ws4", to: "ws15", fromSeq: head.seq, fromHash: head.hash, issuedAt: new Date(t - 1000).toISOString(), expiresAt: new Date(t + 600_000).toISOString(), note: "ws4 lost" };
+  const post = (h: Host, token: string, doc: unknown, runId = "r6") => fetch(`${h.server.url}api/swarm/runs/${runId}/rehome`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(doc) });
+  expect((await post(b, TOKENS.viewer, operatorKey.sign(decision))).status).toBe(403);
+  expect((await post(b, TOKENS.agent, intruder.sign(decision))).status).toBe(403);
+  expect((await post(a, TOKENS.agent, operatorKey.sign(decision))).status).toBe(403);
+  expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, fromHash: "f".repeat(64) }))).status).toBe(409);
+  expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, fromSeq: head.seq + 50 }))).status).toBe(409);
+  expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, runId: "nope" }), "nope")).status).toBe(400);
+  // Expired, or valid for more than a day, is refused.
+  expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, issuedAt: new Date(t - 7200_000).toISOString(), expiresAt: new Date(t - 1000).toISOString() }))).status).toBe(409);
+  expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, expiresAt: new Date(t + 25 * 3600_000).toISOString() }))).status).toBe(400);
+  expect((await post(b, TOKENS.agent, operatorKey.sign(decision), "other")).status).toBe(400);
+  expect(b.swarm.list(100).some((r) => r.id === "r6")).toBe(false);
+  const res = await post(b, TOKENS.agent, operatorKey.sign(decision));
+  expect(res.status).toBe(200);
+  const taken = (await res.json()) as { run: { state: string; frozenFrom: string; coordinator: unknown; movedFrom: string }; units: { id: string; state: string; lease: unknown; epoch: number }[] };
+  expect(taken.run).toMatchObject({ state: "frozen", frozenFrom: "running", coordinator: null, movedFrom: "ws4" });
+  expect(taken.units.find((u) => u.id === "u1")).toMatchObject({ state: "outcome_unknown", lease: null, epoch: 1 });
+  expect(taken.units.find((u) => u.id === "u2")).toMatchObject({ state: "offered" });
+  // Only the operator adopts, whatever the route.
+  expect(() => b.swarm.adopt({ kind: "agent", role: "coordinator", credential: { agent: "coord2", ...coord } }, a.swarm.snapshot("r6")!, "ws4", "x")).toThrow("only the operator");
+  // Taking it over twice is refused.
+  expect((await post(b, TOKENS.agent, operatorKey.sign(decision))).status).toBe(409);
+  // Nothing moves on ws15 until the operator transfers the coordinator lease there; the unit is not reassigned by itself.
+  const coordB = b.swarm.startIncarnation(op, "coord2");
+  b.swarm.transferCoordinator(op, "r6", { agent: "coord2", incarnation: coordB.incarnation });
+  expect(b.swarm.inspect("r6").run.state).toBe("running");
+  expect(b.swarm.inspect("r6").units.find((u) => u.id === "u1")!.state).toBe("outcome_unknown");
+  // ws4 comes back and copies ws15's log: it learns of the move and refuses writes to r6, also from its old workers.
+  b.ledger.mirrorSwarm((after, limit) => b.swarm.events(after, limit), 50, snap(b));
+  await a.ledger.pullOnce();
+  expect(a.swarm.inspect("r6").run).toMatchObject({ movedTo: "ws15", coordinator: null });
+  const w = { kind: "agent" as const, role: "worker" as const, credential: { agent: "w1", ...w1 } };
+  expect(() => a.swarm.start(w, "r6", "u1", 1)).toThrow("was moved to ws15");
+  expect(() => a.swarm.claimCoordinator(c, "r6")).toThrow("was moved to ws15");
+  expect(a.swarm.sweepOpen().failed).toEqual([]);
+  // A third pull changes nothing.
+  await a.ledger.pullOnce();
+  expect(a.swarm.recentEvents("r6", 50).filter((x) => x.kind === "moved")).toHaveLength(1);
 });

@@ -54,7 +54,7 @@ export class SwarmStore {
 
   // Ids of runs that are not approved or stopped, with no limit, so the sweep never skips one.
   openRunIds(): string[] {
-    return this.db.query<{ id: string }, []>("SELECT id FROM swarm_runs WHERE json_extract(doc, '$.state') NOT IN ('approved', 'stopped') ORDER BY id").all().map((r) => r.id);
+    return this.db.query<{ id: string }, []>("SELECT id FROM swarm_runs WHERE json_extract(doc, '$.state') NOT IN ('approved', 'stopped') AND json_extract(doc, '$.movedTo') IS NULL ORDER BY id").all().map((r) => r.id);
   }
 
   // Runs `fn` in one write transaction (BEGIN IMMEDIATE), so a read-check-write cannot interleave with another writer.

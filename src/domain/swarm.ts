@@ -74,6 +74,11 @@ export type SwarmRun = {
   revision: number;
   // Fix plans proposed after a failed review or rejected result. Absent in runs stored before fix plans existed.
   fixPlans?: number;
+  // Set on the host that gave the run up: it was moved to this host by an operator decision, and this copy
+  // takes no more writes. Absent while the run lives here.
+  movedTo?: string;
+  // Set on the host that took the run over: the host it was moved from.
+  movedFrom?: string;
 };
 
 export type SwarmErrorKind = "invalid" | "not_found" | "stale_epoch" | "lease_expired" | "forbidden" | "budget" | "state";
@@ -348,6 +353,13 @@ export const NO_RUN = "-";
 export type UnitPlanItem = Pick<WorkUnit, "id" | "title" | "ownedPaths" | "dependsOn" | "verify">;
 export function validateUnitPlan(runId: string, plan: UnitPlanItem[]): WorkUnit[] {
   if (plan.length === 0) throw new SwarmError("invalid", "a decomposition needs at least one unit");
+  if (plan.length > UNIT_LIMITS.units) throw new SwarmError("invalid", `a plan takes at most ${UNIT_LIMITS.units} units`);
+  for (const u of plan) {
+    if (typeof u.title !== "string" || u.title.length > UNIT_LIMITS.title) throw new SwarmError("invalid", `unit title must be at most ${UNIT_LIMITS.title} characters`);
+    if (!Array.isArray(u.ownedPaths) || u.ownedPaths.length > UNIT_LIMITS.ownedPaths || u.ownedPaths.some((p) => typeof p !== "string" || p.length > UNIT_LIMITS.pathChars)) throw new SwarmError("invalid", `a unit owns at most ${UNIT_LIMITS.ownedPaths} paths of ${UNIT_LIMITS.pathChars} characters`);
+    if (typeof u.verify !== "string" || u.verify.length > UNIT_LIMITS.verifyChars) throw new SwarmError("invalid", `verification command must be at most ${UNIT_LIMITS.verifyChars} characters`);
+    if (!Array.isArray(u.dependsOn) || u.dependsOn.length > UNIT_LIMITS.units) throw new SwarmError("invalid", "dependsOn must be a list of unit ids");
+  }
   const ids = new Set<string>();
   for (const u of plan) {
     if (!ID.test(u.id)) throw new SwarmError("invalid", `unit id ${JSON.stringify(u.id)} is not valid`);
@@ -432,8 +444,33 @@ export function endLeasesOnClose(run: SwarmRun, units: WorkUnit[]): WorkUnit[] {
   return units.map((u) => (u.state === "leased" || u.state === "running" ? { ...u, state: "outcome_unknown" as const, lease: null } : u));
 }
 
+// Size limits keep a run and its units small enough to be logged as signed snapshots (16 KiB per entry),
+// so another host can take the run over when its host is lost.
+export const TASK_LIMITS = { title: 200, acceptanceItems: 20, acceptanceChars: 500, labels: 20, labelChars: 64 } as const;
+export const UNIT_LIMITS = { title: 200, ownedPaths: 32, pathChars: 200, verifyChars: 1000, units: 64 } as const;
+function validateTask(task: Task): void {
+  if (typeof task.title !== "string" || !task.title.trim() || task.title.length > TASK_LIMITS.title) throw new SwarmError("invalid", `task title must be 1-${TASK_LIMITS.title} characters`);
+  if (!Array.isArray(task.acceptance) || task.acceptance.length > TASK_LIMITS.acceptanceItems || task.acceptance.some((a) => typeof a !== "string" || a.length > TASK_LIMITS.acceptanceChars)) throw new SwarmError("invalid", `acceptance takes at most ${TASK_LIMITS.acceptanceItems} items of ${TASK_LIMITS.acceptanceChars} characters`);
+  if (!Array.isArray(task.labels) || task.labels.length > TASK_LIMITS.labels || task.labels.some((l) => typeof l !== "string" || l.length > TASK_LIMITS.labelChars)) throw new SwarmError("invalid", `labels take at most ${TASK_LIMITS.labels} items of ${TASK_LIMITS.labelChars} characters`);
+}
+
+// Takes over a run from a snapshot logged by the host it lived on. The run arrives frozen with no coordinator,
+// so it resumes only when the operator transfers the coordinator lease here. Unit leases held on the lost host
+// end as outcome_unknown: their workers' work is not rerun, it waits for the coordinator or operator to look.
+export function adoptRun(run: SwarmRun, units: WorkUnit[], from: string): { run: SwarmRun; units: WorkUnit[]; ended: WorkUnit[] } {
+  requireOpen(run);
+  if (run.movedTo) throw new SwarmError("state", `run ${run.id} had already moved to ${run.movedTo} in that snapshot`);
+  const foreign = units.filter((u) => u.runId !== run.id);
+  if (foreign.length) throw new SwarmError("invalid", `units from another run: ${foreign.map((u) => u.id).join(", ")}`);
+  const ended = units.filter((u) => u.state === "leased" || u.state === "running");
+  const next: SwarmRun = { ...run, state: "frozen", frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, coordinator: null, movedFrom: from };
+  delete next.movedTo;
+  return { run: next, units: units.map((u) => (ended.includes(u) ? { ...u, state: "outcome_unknown" as const, lease: null } : u)), ended };
+}
+
 export function newRun(id: string, task: Task, now: Date, coordinatorAgent: string, reviewer: string | null = null): SwarmRun {
   if (!ID.test(id) || id === NO_RUN) throw new SwarmError("invalid", "run id is not valid");
+  validateTask(task);
   if (!ID.test(coordinatorAgent)) throw new SwarmError("invalid", "coordinator name is not valid");
   if (reviewer !== null && (!ID.test(reviewer) || reviewer === coordinatorAgent)) throw new SwarmError("invalid", "the reviewer must be a valid name other than the coordinator");
   if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(task.repository)) throw new SwarmError("invalid", "repository must be a https://github.com/<owner>/<repo> URL");

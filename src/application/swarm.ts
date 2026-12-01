@@ -25,6 +25,7 @@ import {
   renewCoordinator,
   renewLease,
   setReviewer,
+  adoptRun,
   startUnit,
   submitUnit,
   transferCoordinator,
@@ -64,6 +65,8 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
   // Every write first applies the time-based rules, so no decision is made on a lease that has already run out.
   const settle = (tx: SwarmTx, runId: string, at: Date): { run: SwarmRun; units: WorkUnit[] } => {
     let run = tx.run(runId);
+    // A run moved to another host by the operator is only a record here; every write goes to its new host.
+    if (run.movedTo) throw new SwarmError("state", `run ${runId} was moved to ${run.movedTo}; act on that host`);
     const frozen = freezeIfCoordinatorLost(run, at);
     if (frozen !== run) {
       tx.event(runId, null, "frozen", "system", `coordinator ${run.coordinator?.holder} lease expired in state ${run.state}; run waits for operator transfer`);
@@ -344,6 +347,40 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
         try { store.write((tx) => { settle(tx, id, now()); }); } catch (e) { failed.push({ runId: id, error: e instanceof Error ? e.message : String(e) }); }
       }
       return { swept: ids.length - failed.length, failed };
+    },
+
+    // Takes over a run from the snapshot logged by its lost host, by operator decision only. `record` logs the
+    // signed decision in the same transaction.
+    adopt(caller: SwarmCaller, snapshot: { run: SwarmRun; units: WorkUnit[] }, from: string, note: string, record?: () => void): RunView {
+      const actor = operatorOnly(caller);
+      const runId = snapshot.run.id;
+      store.write((tx) => {
+        const { run, units, ended } = adoptRun(snapshot.run, snapshot.units, from);
+        tx.insertRun(run);
+        for (const u of units) tx.insertUnit(u);
+        tx.event(runId, null, "adopted", actor.name, `from ${from} in state ${run.frozenFrom}; waits for operator transfer. ${note.slice(0, 500)}`);
+        for (const u of ended) tx.event(runId, u.id, "outcome_unknown", "system", `lease of ${u.lease?.holder} epoch ${u.lease?.epoch} was held on ${from}; waits for coordinator or operator`);
+        record?.();
+      });
+      return view(runId);
+    },
+
+    // The operator moved this run to another host. This copy keeps its history and takes no more writes.
+    markMoved(runId: string, to: string, by: string): boolean {
+      return store.write((tx) => {
+        let run: SwarmRun;
+        try { run = tx.run(runId); } catch (e) { if (e instanceof SwarmError && e.kind === "not_found") return false; throw e; }
+        if (run.movedTo === to) return false;
+        tx.saveRun({ ...run, movedTo: to, coordinator: null });
+        tx.event(runId, null, "moved", by, `run moved to ${to} by operator decision; this host takes no more writes for it`);
+        return true;
+      });
+    },
+
+    // Current run and units for the signed log; null for events outside a run or for a run not held here.
+    snapshot(runId: string): { run: SwarmRun; units: WorkUnit[] } | null {
+      const run = store.run(runId);
+      return run ? { run, units: store.units(runId) } : null;
     },
 
     inspect: (runId: string) => view(runId),

@@ -36,12 +36,14 @@ const mesh = meshUseCases({
   fetchSnapshot: snapshotFetcher(peerToken),
   seeds: settings.seeds,
 });
+const swarmRef = () => swarm;
 const ledger = ledgerUseCases({
   store: new LedgerStore(store.db),
   membership: () => mesh.membership(),
   operatorKey: settings.operatorKey,
   self: { name: settings.name, signer },
   fetchEntries: snapshotFetcher(peerToken),
+  onMovedAway: (runId, to, by) => { if (swarmRef().markMoved(runId, to, by)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
 });
 const swarm = swarmUseCases(new SwarmStore(store.db));
 const fleet = { screen: async () => "", status: async () => ({ sessions: [] }) } as never;
@@ -60,7 +62,7 @@ const round = async () => {
   if (!rec.done) console.warn(`log recovery pending: ${rec.failed.join("; ")}`);
   else if (rec.appended) console.log(`log recovery: ${rec.appended} own entries restored`);
   if (ledger.writable() === null) {
-    try { const n = ledger.mirrorSwarm((after, limit) => swarm.events(after, limit)); if (n) console.log(`log: mirrored ${n} swarm events`); } catch (e) { console.warn(`log mirror: ${e instanceof Error ? e.message : String(e)}`); }
+    try { const n = ledger.mirrorSwarm((after, limit) => swarm.events(after, limit), 50, (runId) => swarm.snapshot(runId)); if (n) console.log(`log: mirrored ${n} swarm events`); } catch (e) { console.warn(`log mirror: ${e instanceof Error ? e.message : String(e)}`); }
   }
   for (const p of await ledger.pullOnce()) {
     if (!p.ok) console.warn(`log pull ${p.peer}: ${p.error}`);

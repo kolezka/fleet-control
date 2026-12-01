@@ -9,6 +9,62 @@ const targets: Target[] = [
     file: "src/domain/swarm.ts",
     test: "src/domain/swarm.test.ts",
     mutations: [
+      ["adopted run not frozen", 'const next: SwarmRun = { ...run, state: "frozen",', 'const next: SwarmRun = { ...run, state: run.state,'],
+      ["adopted run keeps coordinator", 'frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, coordinator: null, movedFrom: from };', 'frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, movedFrom: from };'],
+      ["adopted leases rerun", 'ended.includes(u) ? { ...u, state: "outcome_unknown" as const, lease: null }', 'ended.includes(u) ? { ...u, state: "offered" as const, lease: null }'],
+      ["adopt closed run", "  requireOpen(run);\n  if (run.movedTo) throw", "  if (run.movedTo) throw"],
+      ["adopt moved run", "if (run.movedTo) throw new SwarmError(\"state\", `run ${run.id} had already moved", "if (false) throw new SwarmError(\"state\", `run ${run.id} had already moved"],
+      ["task size unchecked", "  validateTask(task);\n", ""],
+    ],
+  },
+  {
+    file: "src/domain/ledger.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["rehome any signer", 'if (signed.signer !== operatorKey) throw new MeshError("forbidden", "rehome decision', 'if (false) throw new MeshError("forbidden", "rehome decision'],
+      ["rehome any host", "if (d.to !== host) throw", "if (false) throw"],
+      ["rehome lifetime unbounded", "if (life <= 0 || life > MAX_GATE_LIFETIME_SECONDS) throw new MeshError(\"invalid\", `rehome decision", "if (false) throw new MeshError(\"invalid\", `rehome decision"],
+      ["rehome expiry ignored", "if (Date.parse(d.expiresAt) <= now.getTime()) throw", "if (false) throw"],
+    ],
+  },
+  {
+    file: "src/application/ledger.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["rehome without held entry", "if (!held) throw new MeshError(\"stale\", `this host does not hold", "if (false) throw new MeshError(\"stale\", `this host does not hold"],
+      ["rehome hash unchecked", "if (held.hash !== decision.fromHash) throw", "if (false) throw"],
+      ["unit snapshots not logged", '            for (const u of snap.units) logSnapshot(', '            for (const u of []) logSnapshot('],
+      ["move away ignored", "if (d.from === self.name && entry.host === d.to) deps.onMovedAway", "if (false) deps.onMovedAway"],
+    ],
+  },
+  {
+    file: "src/application/swarm.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["moved run still writable", "if (run.movedTo) throw new SwarmError(\"state\", `run ${runId} was moved", "if (false) throw new SwarmError(\"state\", `run ${runId} was moved"],
+      ["adopt by agent", "      const actor = operatorOnly(caller);\n      const runId = snapshot.run.id;", "      const actor = { name: \"x\" };\n      const runId = snapshot.run.id;"],
+      ["adopt not logged", "        record?.();\n      });\n      return view(runId);\n    },\n\n    // The operator moved", "      });\n      return view(runId);\n    },\n\n    // The operator moved"],
+    ],
+  },
+  {
+    file: "src/data/swarm.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["moved runs swept", " AND json_extract(doc, '$.movedTo') IS NULL", ""],
+    ],
+  },
+  {
+    file: "src/server.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["rehome for another run", "if (decision.runId !== req.params.id) return Response.json({ error: { kind: \"invalid\", message: \"decision is for another run\" } }, { status: 400 });\n            const why", "if (false) return Response.json({ error: { kind: \"invalid\", message: \"decision is for another run\" } }, { status: 400 });\n            const why"],
+      ["rehome by viewer", "requirePermission(who ?? undefined, \"write\");\n            const { decision, signed, run, units }", "const { decision, signed, run, units }"],
+    ],
+  },
+  {
+    file: "src/domain/swarm.ts",
+    test: "src/domain/swarm.test.ts",
+    mutations: [
       ["epoch check", "if (epoch !== lease.epoch) throw", "if (false) throw"],
       ["incarnation check", "actor.name !== lease.holder || actor.incarnation !== lease.incarnation", "actor.name !== lease.holder"],
       ["unit lease expiry check", "if (!leaseLive(lease, now)) throw new SwarmError(\"lease_expired\", `unit", "if (false) throw new SwarmError(\"lease_expired\", `unit"],
@@ -23,7 +79,7 @@ const targets: Target[] = [
       ["self review", "if (actor.role === \"reviewer\" && run.agents.includes(actor.name)) throw", "if (false) throw"],
       ["integration before verification", "if (open.length) throw", "if (false) throw"],
       ["integration without units", "if (!units || units.length === 0) throw", "if (false) throw"],
-      ["foreign units in integration", "if (foreign.length) throw", "if (false) throw"],
+      ["foreign units in integration", "    if (foreign.length) throw", "    if (false) throw"],
       ["overlap check", "if (owner !== u.id && (q === norm", "if (false && (q === norm"],
       ["limit ceiling", "if (n > ceiling[key]) throw", "if (false) throw"],
       ["fix round limit", "if (unit.fixRounds >= run.task.limits.maxFixRounds && actor.role !== \"operator\") throw", "if (false) throw"],
@@ -221,7 +277,7 @@ const targets: Target[] = [
       ["gate extra fields", "if (extra.length) throw new MeshError(\"invalid\", `gate decision", "if (false) throw new MeshError(\"invalid\", `gate decision"],
       ["gate any host", "if (g.host !== host) throw", "if (false) throw"],
       ["gate never expires", "if (Date.parse(g.expiresAt) <= now.getTime()) throw", "if (false) throw"],
-      ["gate lifetime unbounded", "if (life <= 0 || life > MAX_GATE_LIFETIME_SECONDS) throw", "if (false) throw"],
+      ["gate lifetime unbounded", "if (life <= 0 || life > MAX_GATE_LIFETIME_SECONDS) throw new MeshError(\"invalid\", `gate decision", "if (false) throw new MeshError(\"invalid\", `gate decision"],
       ["gate from the future", "if (Date.parse(g.issuedAt) > now.getTime() + 30_000) throw", "if (false) throw"],
     ],
   },
@@ -257,7 +313,7 @@ const targets: Target[] = [
     file: "src/application/swarm.ts",
     test: "src/ledger-http-offline.test.ts",
     mutations: [
-      ["gate log outside the move transaction", "        record?.();\n      });\n      return view(runId);", "      });\n      record?.();\n      return view(runId);"],
+      ["gate log outside the move transaction", "        });\n        record?.();\n      });\n      return view(runId);", "        });\n      });\n      record?.();\n      return view(runId);"],
     ],
   },
   {
@@ -282,9 +338,9 @@ const targets: Target[] = [
     test: "src/ledger-http-offline.test.ts",
     mutations: [
       ["signed gate with viewer token", "requirePermission(who ?? undefined, \"write\");\n            const { decision, signed }", "const { decision, signed }"],
-      ["signed gate for another run", "if (decision.runId !== req.params.id) return", "if (false) return"],
+      ["signed gate for another run", "if (decision.runId !== req.params.id) return Response.json({ error: { kind: \"invalid\", message: \"decision is for another run\" } }, { status: 400 });\n            // Refuse before", "if (false) return Response.json({ error: { kind: \"invalid\", message: \"decision is for another run\" } }, { status: 400 });\n            // Refuse before"],
       ["signed gate not logged", "ledger.logGate(signed,", "void (signed),("],
-      ["signed gate moves before log check", "if (why) return Response.json({ error: { kind: \"unavailable\", message: why } }, { status: 503 });", ""],
+      ["signed gate moves before log check", "if (why) return Response.json({ error: { kind: \"unavailable\", message: why } }, { status: 503 });\n            const key = `${signed.signer.slice(0, 8)}… sig ${signed.sig.slice(0, 8)}…`;\n            const run =", "const key = `${signed.signer.slice(0, 8)}… sig ${signed.sig.slice(0, 8)}…`;\n            const run ="],
       ["entries accept negative cursor", "after < 0 ||", ""],
     ],
   },

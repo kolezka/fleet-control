@@ -2,7 +2,8 @@
 // copies of every member's chain from every peer, from where its copy ends. Each copied entry is checked:
 // signature, member key, and link to the previous entry. Swarm events are mirrored into the own chain, and
 // operator-signed gate decisions are applied to a run held here and logged, so their proof travels with the log.
-import { acceptGate, checkLink, GENESIS, parseEntry, type GateDecision, type Head, type LogEntry } from "../domain/ledger.ts";
+import { acceptGate, acceptRehome, checkLink, GENESIS, parseEntry, parseRehome, type GateDecision, type Head, type LogEntry, type RehomeDecision } from "../domain/ledger.ts";
+import type { SwarmRun, WorkUnit } from "../domain/swarm.ts";
 import { keyForEntry, MeshError, type Membership, type Signed } from "../domain/mesh.ts";
 import { createHash } from "node:crypto";
 import { verifySigned, type Signer } from "../data/host-key.ts";
@@ -21,6 +22,10 @@ const jsonBytes = (s: string) => Buffer.byteLength(JSON.stringify(s), "utf8");
 export type FetchEntries = (url: string) => Promise<unknown>;
 export type LedgerReceived = { appended: number; held: number; refused: { what: string; kind: string; message: string }[] };
 export type PullOutcome = { peer: string; ok: boolean; error: string } & LedgerReceived;
+// Current state of a run and its units, logged next to swarm events (only what changed) so another host can
+// take the run over.
+export type SwarmSnapshot = (runId: string) => { run: SwarmRun; units: WorkUnit[] } | null;
+const canon = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 
 export function ledgerUseCases(deps: {
   store: LedgerStore;
@@ -29,8 +34,24 @@ export function ledgerUseCases(deps: {
   self: { name: string; signer: Signer };
   fetchEntries: FetchEntries;
   now?: () => Date;
+  // Called for each copied entry that records a run moved off this host, after its operator signature checks.
+  onMovedAway?: (runId: string, to: string, by: string) => void;
 }) {
   const { store, self } = deps;
+  // Hash of the last snapshot logged per run and unit in this process, so unchanged state is not logged again.
+  const logged = new Map<string, string>();
+  // A snapshot too big for one entry is replaced by a marker with its hash, so the mirror goes on and a later
+  // takeover of that run fails with a clear reason instead of using an older snapshot.
+  const logSnapshot = (key: string, type: "swarm.run" | "swarm.unit", data: { run?: SwarmRun; unit?: WorkUnit }) => {
+    const h = canon(data);
+    if (logged.get(key) === h) return;
+    try { append(type, data); }
+    catch (e) {
+      if (!(e instanceof MeshError && e.kind === "invalid" && e.message.includes("entry data is over"))) throw e;
+      append("swarm.snapshot_too_big", { key, sha256: h, bytes: Buffer.byteLength(JSON.stringify(data), "utf8") });
+    }
+    logged.set(key, h);
+  };
   const now = deps.now ?? (() => new Date());
   const memberKey = (host: string) => deps.membership()?.hosts.find((h) => h.name === host)?.key;
 
@@ -64,7 +85,19 @@ export function ledgerUseCases(deps: {
       if (held && held.hash === hash) return "have";
       throw new MeshError("fork", `peer offered ${self.name}#${entry.seq}, which differs from what this host wrote`);
     }
-    return store.put({ ...signed, body: entry }, hash, (head, held) => checkLink(head, held, entry, hash, signed.signer, keyForEntry(deps.membership(), entry.host, entry.seq)));
+    const verdict = store.put({ ...signed, body: entry }, hash, (head, held) => checkLink(head, held, entry, hash, signed.signer, keyForEntry(deps.membership(), entry.host, entry.seq)));
+    if (verdict === "append" && entry.type === "swarm.rehome") movedAway(entry);
+    return verdict;
+  };
+
+  // A copied rehome entry moving a run off this host stops this host from writing to the run.
+  const movedAway = (entry: LogEntry) => {
+    try {
+      const d = parseRehome(verifySigned((entry.data as { decision?: unknown })?.decision), deps.operatorKey);
+      if (d.from === self.name && entry.host === d.to) deps.onMovedAway?.(d.runId, d.to, `operator key via ${entry.host}#${entry.seq}`);
+    } catch (e) {
+      console.warn(`ledger: rehome entry ${entry.host}#${entry.seq} not applied: ${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   // Pulls one host's chain from one peer, from where our copy ends. Throws on a fetch or page format failure.
@@ -142,11 +175,19 @@ export function ledgerUseCases(deps: {
 
     // Mirrors swarm events written since the last mirror into the own chain, one entry per event.
     // Bounded per call, so a cursor that stops moving cannot spin the gossip round forever.
-    mirrorSwarm(events: (afterSeq: number, limit: number) => SwarmEvent[], maxPages = 50): number {
+    // With `snapshot`, the run's and unit's current state is logged before each event (once per change), so
+    // the chain holds what another host needs to take the run over. A crash between the two repeats a snapshot,
+    // which is harmless: the latest one wins.
+    mirrorSwarm(events: (afterSeq: number, limit: number) => SwarmEvent[], maxPages = 50, snapshot?: SwarmSnapshot): number {
       let n = 0;
       for (let page = 0; page < maxPages; page++) {
         const batch = events(store.cursor("swarm"), PAGE);
         for (const e of batch) {
+          const snap = snapshot?.(e.runId);
+          if (snap) {
+            logSnapshot(`run:${snap.run.id}`, "swarm.run", { run: snap.run });
+            for (const u of snap.units) logSnapshot(`unit:${u.runId}/${u.id}`, "swarm.unit", { unit: u });
+          }
           append("swarm.event", bounded(e), () => store.setCursor("swarm", e.seq));
           n++;
         }
@@ -161,6 +202,42 @@ export function ledgerUseCases(deps: {
       return { decision: acceptGate(signed, deps.operatorKey, self.name, now()), signed };
     },
     logGate: (signed: Signed<unknown>, outcome: string) => append("swarm.gate", { decision: signed, outcome }),
+
+    // Checks a rehome decision for this host and finds the run in the lost host's chain as of the entry the
+    // operator named: the latest run and unit snapshots at or before that seq. The copy held here must contain
+    // exactly that entry, so the operator and this host mean the same history.
+    checkRehome(doc: unknown): { decision: RehomeDecision; signed: Signed<unknown>; run: SwarmRun; units: WorkUnit[] } {
+      const signed = verifySigned(doc);
+      const decision = acceptRehome(signed, deps.operatorKey, self.name, now());
+      const held = store.held(decision.from, decision.fromSeq);
+      if (!held) throw new MeshError("stale", `this host does not hold ${decision.from}#${decision.fromSeq} yet; wait for replication`);
+      if (held.hash !== decision.fromHash) throw new MeshError("fork", `${decision.from}#${decision.fromSeq} held here has another hash than the decision names`);
+      let run: SwarmRun | null = null;
+      const units = new Map<string, WorkUnit>();
+      for (let after = 0; after < decision.fromSeq; ) {
+        const page = store.entriesAfter(decision.from, after, PAGE);
+        if (!page.entries.length) break;
+        for (const e of page.entries) {
+          if (e.body.seq > decision.fromSeq) break;
+          after = e.body.seq;
+          const data = e.body.data as { run?: SwarmRun; unit?: WorkUnit; decision?: unknown };
+          if (e.body.type === "swarm.run" && data.run?.id === decision.runId) run = data.run;
+          if (e.body.type === "swarm.unit" && data.unit?.runId === decision.runId) units.set(data.unit.id, data.unit);
+          const big = data as { key?: string };
+          if (e.body.type === "swarm.snapshot_too_big" && (big.key === `run:${decision.runId}` || big.key?.startsWith(`unit:${decision.runId}/`))) {
+            throw new MeshError("invalid", `${decision.from}#${e.body.seq} could not log ${big.key} (too big); this run cannot be taken over from the log`);
+          }
+          if (e.body.type === "swarm.rehome") {
+            const d = parseRehome(verifySigned(data.decision), deps.operatorKey);
+            if (d.runId === decision.runId) run = null, units.clear();
+          }
+        }
+        if (!page.more) break;
+      }
+      if (!run) throw new MeshError("invalid", `${decision.from}'s log up to #${decision.fromSeq} holds no snapshot of run ${decision.runId}`);
+      return { decision, signed, run, units: [...units.values()] };
+    },
+    logRehome: (signed: Signed<unknown>, outcome: string) => append("swarm.rehome", { decision: signed, outcome }),
 
     // One replication round: from each other member, every other host's chain (members and retired hosts)
     // after our copy, a page at a time. Peers are asked one after another, so a later peer sees what an
