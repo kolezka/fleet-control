@@ -20,6 +20,8 @@ import {
   startUnit,
   submitUnit,
   SwarmError,
+  endLeasesOnClose,
+  setReviewer,
   transferCoordinator,
   validateLimits,
   validateUnitPlan,
@@ -50,7 +52,7 @@ const kind = (fn: () => unknown) => {
 };
 
 function running(): { run: SwarmRun; units: WorkUnit[] } {
-  let run = newRun("r1", task, T0);
+  let run = newRun("r1", task, T0, "coord", "rev");
   run = claimCoordinator(run, coord, T0, 600);
   run = moveRun(run, coord, E, "propose_decomposition", T0);
   run = moveRun(run, operator, null, "approve_decomposition", T0);
@@ -191,7 +193,7 @@ describe("coordinator lease and failover", () => {
   });
 
   test("a transfer resumes the state the run froze in, so no gate is skipped", () => {
-    let run = newRun("r1", task, T0);
+    let run = newRun("r1", task, T0, "coord", "rev");
     run = claimCoordinator(run, coord, T0, 60);
     run = moveRun(run, coord, E, "propose_decomposition", T0);
     const frozen = freezeIfCoordinatorLost(run, at(60));
@@ -221,7 +223,7 @@ describe("coordinator lease and failover", () => {
   });
 
   test("only a coordinator agent can claim, and renewal checks holder, expiry and seconds", () => {
-    const fresh = newRun("r1", task, T0);
+    const fresh = newRun("r1", task, T0, "coord", "rev");
     expect(kind(() => claimCoordinator(fresh, w1, T0))).toBe("forbidden");
     expect(kind(() => claimCoordinator(fresh, coord, T0, 1e9))).toBe("invalid");
     const run = claimCoordinator(fresh, coord, T0, 60);
@@ -272,7 +274,7 @@ describe("runs do not mix", () => {
 
 describe("gates and roles", () => {
   test("gates move only by the operator", () => {
-    let run = newRun("r1", task, T0);
+    let run = newRun("r1", task, T0, "coord", "rev");
     run = claimCoordinator(run, coord, T0, 600);
     run = moveRun(run, coord, E, "propose_decomposition", T0);
     expect(kind(() => moveRun(run, coord, E, "approve_decomposition", T0))).toBe("forbidden");
@@ -302,6 +304,11 @@ describe("gates and roles", () => {
     let { run } = running();
     run = { ...run, state: "reviewing", agents: [...run.agents, "w1"] };
     expect(kind(() => moveRun(run, { role: "reviewer", name: "w1", incarnation: "r" }, null, "review_passed", T0))).toBe("forbidden");
+    // Someone who never worked on the run is still not the named reviewer.
+    expect(kind(() => moveRun(run, { role: "reviewer", name: "outsider", incarnation: "o" }, null, "review_passed", T0))).toBe("forbidden");
+    // The named reviewer is refused too once it has held a lease in the run.
+    expect(kind(() => moveRun({ ...run, agents: [...run.agents, "rev"] }, { role: "reviewer", name: "rev", incarnation: "r" }, null, "review_passed", T0))).toBe("forbidden");
+    expect(kind(() => moveRun({ ...run, reviewer: null }, { role: "reviewer", name: "rev", incarnation: "r" }, null, "review_passed", T0))).toBe("forbidden");
     run = moveRun(run, { role: "reviewer", name: "rev", incarnation: "r" }, null, "review_passed", T0);
     expect(run.state).toBe("awaiting_approval");
     expect(kind(() => moveRun(run, coord, E, "approve", T0))).toBe("forbidden");
@@ -313,14 +320,14 @@ describe("gates and roles", () => {
   test("submission is a claim: only coordinator verification of that commit moves it on", () => {
     const { run, unit } = submitted();
     expect(unit.state).toBe("submitted");
-    expect(kind(() => markIntegrated({ ...run, state: "integrating" }, unit, coord, E, at(3)))).toBe("state");
+    expect(kind(() => markIntegrated({ ...run, state: "integrating" }, unit, coord, E, SHA3, at(3)))).toBe("state");
     expect(kind(() => verifyUnit(run, unit, w1, E, SHA2, true, at(3)))).toBe("forbidden");
     expect(kind(() => verifyUnit(run, unit, coord, E, SHA3, true, at(3)))).toBe("stale_epoch");
     const v = verifyUnit(run, unit, coord, E, SHA2, true, at(3));
     expect(v.state).toBe("verified");
     expect(v.verifiedCommit).toBe(SHA2);
-    expect(kind(() => markIntegrated(run, v, coord, E, at(4)))).toBe("state");
-    expect(markIntegrated({ ...run, state: "integrating" }, v, coord, E, at(4)).state).toBe("integrated");
+    expect(kind(() => markIntegrated(run, v, coord, E, SHA3, at(4)))).toBe("state");
+    expect(markIntegrated({ ...run, state: "integrating" }, v, coord, E, SHA3, at(4)).state).toBe("integrated");
   });
 
   test("only a submitted unit can be verified", () => {
@@ -404,8 +411,40 @@ describe("decomposition plan", () => {
   test("changes outside owned paths are reported", () => {
     expect(pathsOutsideOwnership({ ownedPaths: ["src/a"] }, ["src/a/x.ts", "src/ab.ts", "README.md"])).toEqual(["src/ab.ts", "README.md"]);
   });
+  test("only the named coordinator may claim a new run", () => {
+    const fresh = newRun("r1", task, T0, "coord", "rev");
+    expect(kind(() => claimCoordinator(fresh, { ...coord, name: "w1" }, T0))).toBe("forbidden");
+    expect(kind(() => claimCoordinator(fresh, { ...w1, name: "coord" }, T0))).toBe("forbidden");
+    expect(claimCoordinator(fresh, coord, T0).coordinatorEpoch).toBe(1);
+    expect(kind(() => newRun("r1", task, T0, "coord", "coord"))).toBe("invalid");
+  });
+  test("only the operator names the reviewer, and never someone who worked on the run", () => {
+    const { run } = running();
+    const worked = { ...run, agents: [...run.agents, "w1"] };
+    expect(kind(() => setReviewer(worked, coord, "r2"))).toBe("forbidden");
+    expect(kind(() => setReviewer(worked, operator, "w1"))).toBe("forbidden");
+    expect(kind(() => setReviewer(worked, operator, "coord"))).toBe("forbidden");
+    expect(setReviewer(worked, operator, "r2").reviewer).toBe("r2");
+  });
+  test("closing a run ends live leases as outcome_unknown and leaves other units alone", () => {
+    const { run, unit, units } = submitted();
+    const leased = { ...units[1]!, state: "leased" as const, lease: { holder: "w2", incarnation: "w2-a", epoch: 1, expiresAt: at(60).toISOString() } };
+    const running2 = { ...leased, id: "u3", state: "running" as const };
+    const all = [unit, leased, running2];
+    expect(endLeasesOnClose(run, all)).toBe(all);
+    const out = endLeasesOnClose({ ...run, state: "stopped" }, all);
+    expect(out.map((u) => u.state)).toEqual(["submitted", "outcome_unknown", "outcome_unknown"]);
+    expect(out[1]!.lease).toBeNull();
+    expect(out[0]).toBe(unit);
+  });
+  test("integration stores the merge commit", () => {
+    const { run, unit } = submitted();
+    const v = verifyUnit(run, unit, coord, E, SHA2, true, at(3));
+    expect(kind(() => markIntegrated({ ...run, state: "integrating" }, v, coord, E, "abc", at(4)))).toBe("invalid");
+    expect(markIntegrated({ ...run, state: "integrating" }, v, coord, E, SHA3, at(4)).mergeCommit).toBe(SHA3);
+  });
   test("run creation checks repository URL and base commit", () => {
-    expect(kind(() => newRun("r", { ...task, repository: "git@github.com:x/y" }, T0))).toBe("invalid");
-    expect(kind(() => newRun("r", { ...task, baseCommit: "abc" }, T0))).toBe("invalid");
+    expect(kind(() => newRun("r", { ...task, repository: "git@github.com:x/y" }, T0, "coord"))).toBe("invalid");
+    expect(kind(() => newRun("r", { ...task, baseCommit: "abc" }, T0, "coord"))).toBe("invalid");
   });
 });

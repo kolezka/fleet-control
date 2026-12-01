@@ -26,7 +26,7 @@ function service() {
 const op: Caller = { name: "owner", role: "operator" };
 const agentToken: Caller = { name: "agent-host", role: "agent" };
 const viewer: Caller = { name: "v", role: "viewer" };
-const submit = { runId: "r1", taskId: "t1", title: "x", acceptance: ["tests pass"], repository: "https://github.com/kolezka/spiderfoottoe", baseCommit: SHA };
+const submit = { runId: "r1", taskId: "t1", title: "x", acceptance: ["tests pass"], repository: "https://github.com/kolezka/spiderfoottoe", baseCommit: SHA, coordinator: "coord", reviewer: "rev" };
 
 test("operator tools refuse agent and viewer tokens", async () => {
   const { call } = service();
@@ -80,4 +80,33 @@ test("the whole run path over MCP ends with the operator's approval", async () =
   expect(done.ok.run.state).toBe("approved");
   const kinds = (await call(viewer, "swarm_events", { runId: "r1" })).ok.events.map((e: { kind: string }) => e.kind);
   expect(kinds).toEqual(["created", "coordinator_claimed", "decomposition_proposed", "approve_decomposition", "assigned", "running", "submitted", "verified", "start_integration", "integrated", "request_review", "review_passed", "approve"]);
+});
+
+test("coordinator-or-operator tools refuse partial credentials and agent tokens without credentials", async () => {
+  const { call } = service();
+  await call(op, "swarm_task_submit", submit);
+  const c = (await call(op, "swarm_incarnation_start", { agent: "coord" })).ok;
+  const w = (await call(op, "swarm_incarnation_start", { agent: "w1" })).ok;
+  const base = { runId: "r1", unitId: "u1", toAgent: "w1", toIncarnation: w.incarnation };
+  // Operator token with a credential missing its token must not run as the operator.
+  expect((await call(op, "swarm_spend_record", { runId: "r1", usd: 1, agent: "coord", incarnation: c.incarnation })).error).toStartWith("invalid");
+  expect((await call(op, "swarm_run_inspect", { runId: "r1" })).ok.run.spentUsd).toBe(0);
+  // Agent token with no credential falls through to the operator path and is refused there.
+  for (const [name, args] of [
+    ["swarm_unit_assign", base],
+    ["swarm_unit_verify", { runId: "r1", unitId: "u1", commit: SHA, passed: true, evidence: "x" }],
+    ["swarm_unit_integrate", { runId: "r1", unitId: "u1", mergeCommit: SHA }],
+    ["swarm_unit_drop", { runId: "r1", unitId: "u1", reason: "x" }],
+    ["swarm_spend_record", { runId: "r1", usd: 1 }],
+    ["swarm_reviewer_set", { runId: "r1", reviewer: "rev2" }],
+  ] as const) expect((await call(agentToken, name, args)).error, name).toStartWith("forbidden");
+});
+
+test("agent writes record the authenticated principal that carried them", async () => {
+  const { call } = service();
+  await call(op, "swarm_task_submit", submit);
+  const c = (await call(op, "swarm_incarnation_start", { agent: "coord" })).ok;
+  await call(agentToken, "swarm_coordinator_claim", { runId: "r1", agent: "coord", incarnation: c.incarnation, token: c.token });
+  const ev = (await call(viewer, "swarm_events", { runId: "r1" })).ok.events;
+  expect(ev.find((e: { kind: string }) => e.kind === "coordinator_claimed").actor).toBe("coord via agent-host");
 });

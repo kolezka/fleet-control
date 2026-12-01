@@ -31,11 +31,16 @@ export function registerSwarmTools(server: McpServer, swarm: SwarmUseCases, prin
   };
   const agent = (role: "coordinator" | "worker" | "reviewer", c: { agent: string; incarnation: string; token: string }): SwarmCaller => {
     requirePermission(principal, "write");
-    return { kind: "agent", role, credential: c };
+    return { kind: "agent", role, credential: { agent: c.agent, incarnation: c.incarnation, token: c.token }, via: principal?.name };
   };
-  // A coordinator-or-operator tool: with a credential it acts as the coordinator, without one as the operator.
-  const coordOrOperator = (a: { agent?: string; incarnation?: string; token?: string; operatorName?: string }): SwarmCaller =>
-    a.agent && a.incarnation && a.token ? agent("coordinator", { agent: a.agent, incarnation: a.incarnation, token: a.token }) : operator(a.operatorName);
+  // A coordinator-or-operator tool: with a full credential it acts as the coordinator, with none as the operator.
+  // A partial credential is refused, so a coordinator call that lost its token never runs with operator powers.
+  const coordOrOperator = (a: { agent?: string; incarnation?: string; token?: string; operatorName?: string }): SwarmCaller => {
+    const given = [a.agent, a.incarnation, a.token].filter((v) => v !== undefined).length;
+    if (given === 3) return agent("coordinator", { agent: a.agent!, incarnation: a.incarnation!, token: a.token! });
+    if (given > 0) throw new SwarmError("invalid", "pass agent, incarnation and token together, or none to act as the operator");
+    return operator(a.operatorName);
+  };
   const optionalCredential = { agent: id.optional(), incarnation: z.string().uuid().optional(), token: z.string().min(20).max(200).optional(), operatorName: z.string().min(1).max(100).optional() };
 
   server.registerTool("swarm_incarnation_start", {
@@ -49,15 +54,17 @@ export function registerSwarmTools(server: McpServer, swarm: SwarmUseCases, prin
       runId: id, taskId: id, title: z.string().min(1).max(200), acceptance: z.array(z.string().min(1).max(500)).min(1).max(20),
       repository: z.string().url().max(300), baseCommit: sha, labels: z.array(z.string().max(50)).max(10).default([]),
       limits: z.object({ maxAgents: z.number().int(), maxWallHours: z.number(), maxSpendUsd: z.number(), maxFixRounds: z.number().int() }).partial().optional(),
+      coordinator: id.describe("Agent name that alone may claim this run as coordinator"),
+      reviewer: id.optional().describe("Agent name that alone may review this run; can be set later with swarm_reviewer_set"),
       operatorName: z.string().min(1).max(100).optional(),
     },
   }, async (a) => attempt(() => swarm.createRun(operator(a.operatorName), {
-    runId: a.runId,
+    runId: a.runId, coordinator: a.coordinator, reviewer: a.reviewer ?? null,
     task: { id: a.taskId, title: a.title, acceptance: a.acceptance, repository: a.repository, baseCommit: a.baseCommit, labels: a.labels, limits: { ...DEFAULT_RUN_LIMITS, ...a.limits } },
   })));
 
   server.registerTool("swarm_coordinator_claim", {
-    description: "Coordinator: claim a new run (only once per run). Returns the run with coordinatorEpoch; pass that epoch on every coordinator write. Renew before the lease runs out or the run freezes until the operator transfers it.",
+    description: "Coordinator: claim a new run (only once per run, and only the coordinator the operator named). Returns the run with coordinatorEpoch; pass that epoch on every coordinator write. Renew before the lease runs out or the run freezes until the operator transfers it.",
     inputSchema: { runId: id, ...credential, seconds },
   }, async (a) => attempt(() => swarm.claimCoordinator(agent("coordinator", a), a.runId, a.seconds)));
 
@@ -70,6 +77,11 @@ export function registerSwarmTools(server: McpServer, swarm: SwarmUseCases, prin
     description: "Operator: give a frozen or live run to another coordinator incarnation. Raises the coordinator epoch, so the old coordinator's writes are refused. The run resumes the state it froze in.",
     inputSchema: { runId: id, toAgent: id, toIncarnation: z.string().uuid(), operatorName: z.string().min(1).max(100).optional() },
   }, async (a) => attempt(() => swarm.transferCoordinator(operator(a.operatorName), a.runId, { agent: a.toAgent, incarnation: a.toIncarnation })));
+
+  server.registerTool("swarm_reviewer_set", {
+    description: "Operator: name the reviewer of a run. It must not be the coordinator or anyone who held a lease in the run.",
+    inputSchema: { runId: id, reviewer: id, operatorName: z.string().min(1).max(100).optional() },
+  }, async (a) => attempt(() => swarm.setReviewer(operator(a.operatorName), a.runId, a.reviewer)));
 
   server.registerTool("swarm_decomposition_propose", {
     description: "Coordinator: propose work units. Owned paths must not overlap; dependencies must not form a cycle. The run then waits for the operator to approve or reject the decomposition.",
@@ -85,7 +97,7 @@ export function registerSwarmTools(server: McpServer, swarm: SwarmUseCases, prin
   }, async (a) => attempt(() => swarm.move(operator(a.operatorName), a.runId, a.move, null, a.note)));
 
   server.registerTool("swarm_run_move", {
-    description: `Coordinator or reviewer: move the run. Coordinator: start_integration, request_review (with epoch). Reviewer: review_passed, review_failed. Moves: ${RUN_MOVE_NAMES.join(", ")}. Gates belong to the operator; use swarm_gate_answer.`,
+    description: `Coordinator or reviewer: move the run. Coordinator: start_integration, request_review (with epoch). Reviewer (only the one the operator named): review_passed, review_failed. Moves: ${RUN_MOVE_NAMES.join(", ")}. Gates belong to the operator; use swarm_gate_answer.`,
     inputSchema: { runId: id, role: z.enum(["coordinator", "reviewer"]), ...credential, epoch: epoch.optional(), move: z.enum(["start_integration", "request_review", "review_passed", "review_failed"]), note: z.string().max(4000).default("") },
   }, async (a) => attempt(() => swarm.move(agent(a.role, a), a.runId, a.move, a.epoch ?? null, a.note)));
 

@@ -29,13 +29,16 @@ export class SwarmStore {
   }
 
   // Starts a new incarnation for an agent and fences every older one.
-  startIncarnation(agent: string): { incarnation: string; token: string } {
+  // Swarm events are per run; incarnation starts are logged under the pseudo run id "-".
+  startIncarnation(agent: string, by: string): { incarnation: string; token: string } {
     const id = crypto.randomUUID();
     const token = randomBytes(32).toString("base64url");
     this.db.transaction(() => {
+      const fenced = this.db.query<{ id: string }, [string]>("SELECT id FROM swarm_incarnations WHERE agent = ? AND active = 1").all(agent).map((r) => r.id);
       this.db.query("UPDATE swarm_incarnations SET active = 0 WHERE agent = ? AND active = 1").run(agent);
       this.db.query("INSERT INTO swarm_incarnations (id, agent, token_hash, active, created_at) VALUES (?, ?, ?, 1, ?)").run(id, agent, digest(token), this.now().toISOString());
-    })();
+      this.db.query("INSERT INTO swarm_events (run_id, unit_id, kind, actor, detail, at) VALUES ('-', NULL, 'incarnation_started', ?, ?, ?)").run(by, JSON.stringify({ agent, incarnation: id, fenced }), this.now().toISOString());
+    }).immediate();
     return { incarnation: id, token };
   }
 
@@ -43,6 +46,15 @@ export class SwarmStore {
   activeIncarnation(agent: string, incarnation: string, token: string): boolean {
     const row = this.db.query<{ n: number }, [string, string, string]>("SELECT 1 AS n FROM swarm_incarnations WHERE id = ? AND agent = ? AND token_hash = ? AND active = 1").get(incarnation, agent, digest(token));
     return !!row;
+  }
+
+  activeIncarnationId(agent: string): string | null {
+    return this.db.query<{ id: string }, [string]>("SELECT id FROM swarm_incarnations WHERE agent = ? AND active = 1").get(agent)?.id ?? null;
+  }
+
+  // Ids of runs that are not approved or stopped, with no limit, so the sweep never skips one.
+  openRunIds(): string[] {
+    return this.db.query<{ id: string }, []>("SELECT id FROM swarm_runs WHERE json_extract(doc, '$.state') NOT IN ('approved', 'stopped') ORDER BY id").all().map((r) => r.id);
   }
 
   // Runs `fn` in one write transaction (BEGIN IMMEDIATE), so a read-check-write cannot interleave with another writer.

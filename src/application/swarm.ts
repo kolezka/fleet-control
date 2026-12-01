@@ -14,6 +14,7 @@ import {
   assignUnit,
   claimCoordinator,
   dropUnit,
+  endLeasesOnClose,
   expireLeases,
   freezeIfCoordinatorLost,
   markIntegrated,
@@ -23,6 +24,7 @@ import {
   recordSpend,
   renewCoordinator,
   renewLease,
+  setReviewer,
   startUnit,
   submitUnit,
   transferCoordinator,
@@ -31,7 +33,8 @@ import {
 } from "../domain/swarm.ts";
 
 export type AgentCredential = { agent: string; incarnation: string; token: string };
-export type SwarmCaller = { kind: "operator"; name: string } | { kind: "agent"; role: Exclude<ActorRole, "operator">; credential: AgentCredential };
+// `via` is the authenticated principal that carried an agent's call; it is logged next to the agent name.
+export type SwarmCaller = { kind: "operator"; name: string } | { kind: "agent"; role: Exclude<ActorRole, "operator">; credential: AgentCredential; via?: string };
 export type RunView = { run: SwarmRun; units: WorkUnit[]; ready: string[] };
 
 const AGENT_NAME = /^[A-Za-z0-9._-]{1,64}$/;
@@ -42,6 +45,11 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
     const c = caller.credential;
     if (!store.activeIncarnation(c.agent, c.incarnation, c.token)) throw new SwarmError("forbidden", `incarnation ${c.incarnation} of ${c.agent} is not active`);
     return { role: caller.role, name: c.agent, incarnation: c.incarnation };
+  };
+  const who = (caller: SwarmCaller, actor: Actor) => (caller.kind === "agent" && caller.via && caller.via !== actor.name ? `${actor.name} via ${caller.via}` : actor.name);
+  // The target of an assignment or transfer must be the agent's live incarnation.
+  const requireLive = (to: { agent: string; incarnation: string }) => {
+    if (store.activeIncarnationId(to.agent) !== to.incarnation) throw new SwarmError("invalid", `${to.incarnation} is not the active incarnation of ${to.agent}`);
   };
   const operatorOnly = (caller: SwarmCaller) => {
     if (caller.kind !== "operator") throw new SwarmError("forbidden", "only the operator may do this");
@@ -81,36 +89,37 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
   return {
     // Operator only: an agent identity is started by the human or by the host service on the human's behalf.
     startIncarnation(caller: SwarmCaller, agent: string) {
-      operatorOnly(caller);
+      const actor = operatorOnly(caller);
       if (!AGENT_NAME.test(agent)) throw new SwarmError("invalid", "agent name must be 1-64 characters [A-Za-z0-9._-]");
-      return store.startIncarnation(agent);
+      return store.startIncarnation(agent, actor.name);
     },
 
-    createRun(caller: SwarmCaller, input: { runId: string; task: Task }): RunView {
+    // The operator names the coordinator up front; only that agent may claim the run.
+    createRun(caller: SwarmCaller, input: { runId: string; task: Task; coordinator: string; reviewer?: string | null }): RunView {
       const actor = operatorOnly(caller);
       store.write((tx) => {
-        const run = newRun(input.runId, input.task, now());
+        const run = newRun(input.runId, input.task, now(), input.coordinator, input.reviewer ?? null);
         tx.insertRun(run);
-        tx.event(run.id, null, "created", actor.name, JSON.stringify({ repository: run.task.repository, baseCommit: run.task.baseCommit, limits: run.task.limits }));
+        tx.event(run.id, null, "created", actor.name, JSON.stringify({ repository: run.task.repository, baseCommit: run.task.baseCommit, limits: run.task.limits, coordinator: run.coordinatorAgent, reviewer: run.reviewer }));
       });
       return view(input.runId);
     },
 
     claimCoordinator(caller: SwarmCaller, runId: string, seconds?: number): RunView {
-      const actor = actorOf(caller);
       store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run } = settle(tx, runId, at);
         const next = claimCoordinator(run, actor, at, seconds);
         tx.saveRun(next);
-        tx.event(runId, null, "coordinator_claimed", actor.name, `epoch ${next.coordinatorEpoch}`);
+        tx.event(runId, null, "coordinator_claimed", who(caller, actor), `epoch ${next.coordinatorEpoch}`);
       });
       return view(runId);
     },
 
     renewCoordinator(caller: SwarmCaller, runId: string, epoch: number, seconds?: number): RunView {
-      const actor = actorOf(caller);
       store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run } = settle(tx, runId, at);
         tx.saveRun(renewCoordinator(run, actor, epoch, at, seconds));
@@ -121,6 +130,7 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
     transferCoordinator(caller: SwarmCaller, runId: string, to: { agent: string; incarnation: string }): RunView {
       const actor = operatorOnly(caller);
       store.write((tx) => {
+        requireLive(to);
         const at = now();
         const { run } = settle(tx, runId, at);
         const next = transferCoordinator(run, actor, to, at);
@@ -130,9 +140,19 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
       return view(runId);
     },
 
-    proposeDecomposition(caller: SwarmCaller, runId: string, epoch: number, plan: UnitPlanItem[]): RunView {
-      const actor = actorOf(caller);
+    setReviewer(caller: SwarmCaller, runId: string, reviewer: string): RunView {
+      const actor = operatorOnly(caller);
       store.write((tx) => {
+        const { run } = settle(tx, runId, now());
+        tx.saveRun(setReviewer(run, actor, reviewer));
+        tx.event(runId, null, "reviewer_named", actor.name, reviewer);
+      });
+      return view(runId);
+    },
+
+    proposeDecomposition(caller: SwarmCaller, runId: string, epoch: number, plan: UnitPlanItem[]): RunView {
+      store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
         // A rejected decomposition leaves only dropped units behind; a live one blocks a second proposal.
@@ -143,55 +163,69 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
         if (clash) throw new SwarmError("invalid", `unit id ${clash.id} was used by an earlier decomposition`);
         for (const u of validateUnitPlan(runId, plan)) tx.insertUnit(u);
         tx.saveRun(next);
-        tx.event(runId, null, "decomposition_proposed", actor.name, plan.map((u) => `${u.id}: ${u.ownedPaths.join(",")}`).join("; "));
+        tx.event(runId, null, "decomposition_proposed", who(caller, actor), plan.map((u) => `${u.id}: ${u.ownedPaths.join(",")}`).join("; "));
       });
       return view(runId);
     },
 
     move(caller: SwarmCaller, runId: string, move: RunMove, epoch: number | null, note = ""): RunView {
-      const actor = actorOf(caller);
       if (move === "propose_decomposition") throw new SwarmError("invalid", "use proposeDecomposition");
       store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
         const next = moveRun(run, actor, epoch, move, at, units);
         // Rejecting the decomposition drops the proposed units so the coordinator can propose again.
-        if (move === "reject_decomposition") for (const u of units) if (u.state !== "dropped") tx.saveUnit({ ...u, state: "dropped" });
+        if (move === "reject_decomposition") {
+          for (const u of units) {
+            if (u.state === "dropped") continue;
+            tx.saveUnit({ ...u, state: "dropped" });
+            tx.event(runId, u.id, "dropped", who(caller, actor), "decomposition rejected");
+          }
+        }
         tx.saveRun(next);
-        tx.event(runId, null, move, actor.name, note.slice(0, 4000));
+        tx.event(runId, null, move, who(caller, actor), note.slice(0, 4000));
+        // Closing a run ends live leases; the work they covered stays outcome_unknown.
+        const closed = endLeasesOnClose(next, units);
+        closed.forEach((u, i) => {
+          if (u === units[i]) return;
+          tx.saveUnit(u);
+          tx.event(runId, u.id, "outcome_unknown", "system", `run ${next.state}; lease of ${units[i]!.lease?.holder} epoch ${units[i]!.lease?.epoch} ended`);
+        });
       });
       return view(runId);
     },
 
     assign(caller: SwarmCaller, runId: string, unitId: string, epoch: number | null, input: AssignInput): RunView {
-      const actor = actorOf(caller);
       store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
+        requireLive(input);
         const before = unitIn(units, unitId);
         const r = assignUnit(run, units, unitId, actor, epoch, input, at);
         tx.saveRun(r.run);
         tx.saveUnit(r.unit);
-        tx.event(runId, unitId, "assigned", actor.name, `to ${input.agent} epoch ${r.unit.epoch}${before.state === "outcome_unknown" ? " (after outcome_unknown)" : ""}`);
+        tx.event(runId, unitId, "assigned", who(caller, actor), `to ${input.agent} epoch ${r.unit.epoch}${before.state === "outcome_unknown" ? " (after outcome_unknown)" : ""}`);
       });
       return view(runId);
     },
 
     start(caller: SwarmCaller, runId: string, unitId: string, epoch: number): WorkUnit {
-      const actor = actorOf(caller);
       return store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
         const u = startUnit(run, unitIn(units, unitId), actor, epoch, at);
         tx.saveUnit(u);
-        tx.event(runId, unitId, "running", actor.name, `epoch ${epoch}`);
+        tx.event(runId, unitId, "running", who(caller, actor), `epoch ${epoch}`);
         return u;
       });
     },
 
     heartbeat(caller: SwarmCaller, runId: string, unitId: string, epoch: number, seconds?: number): WorkUnit {
-      const actor = actorOf(caller);
       return store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
         const u = renewLease(run, unitIn(units, unitId), actor, epoch, at, seconds);
@@ -201,62 +235,61 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
     },
 
     submit(caller: SwarmCaller, runId: string, unitId: string, epoch: number, branch: string, commit: string, evidence: string): WorkUnit {
-      const actor = actorOf(caller);
       return store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
         const u = submitUnit(run, unitIn(units, unitId), actor, epoch, branch, commit, at);
         tx.saveUnit(u);
-        tx.event(runId, unitId, "submitted", actor.name, JSON.stringify({ branch, commit, epoch, evidence: evidence.slice(0, 4000) }));
+        tx.event(runId, unitId, "submitted", who(caller, actor), JSON.stringify({ branch, commit, epoch, evidence: evidence.slice(0, 4000) }));
         return u;
       });
     },
 
     verify(caller: SwarmCaller, runId: string, unitId: string, epoch: number | null, commit: string, passed: boolean, evidence: string): WorkUnit {
-      const actor = actorOf(caller);
       return store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
         const u = verifyUnit(run, unitIn(units, unitId), actor, epoch, commit, passed, at);
         tx.saveUnit(u);
-        tx.event(runId, unitId, passed ? "verified" : "verification_failed", actor.name, JSON.stringify({ commit, evidence: evidence.slice(0, 4000) }));
+        tx.event(runId, unitId, passed ? "verified" : "verification_failed", who(caller, actor), JSON.stringify({ commit, evidence: evidence.slice(0, 4000) }));
         return u;
       });
     },
 
     integrate(caller: SwarmCaller, runId: string, unitId: string, epoch: number | null, mergeCommit: string): WorkUnit {
-      const actor = actorOf(caller);
-      if (!/^[0-9a-f]{40}$/.test(mergeCommit)) throw new SwarmError("invalid", "merge commit must be a full 40-character hex id");
       return store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
-        const u = markIntegrated(run, unitIn(units, unitId), actor, epoch, at);
+        const u = markIntegrated(run, unitIn(units, unitId), actor, epoch, mergeCommit, at);
         tx.saveUnit(u);
-        tx.event(runId, unitId, "integrated", actor.name, mergeCommit);
+        tx.event(runId, unitId, "integrated", who(caller, actor), mergeCommit);
         return u;
       });
     },
 
     drop(caller: SwarmCaller, runId: string, unitId: string, epoch: number | null, reason: string): WorkUnit {
-      const actor = actorOf(caller);
       return store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
         const u = dropUnit(run, unitIn(units, unitId), actor, epoch, at);
         tx.saveUnit(u);
-        tx.event(runId, unitId, "dropped", actor.name, reason.slice(0, 4000));
+        tx.event(runId, unitId, "dropped", who(caller, actor), reason.slice(0, 4000));
         return u;
       });
     },
 
     recordSpend(caller: SwarmCaller, runId: string, epoch: number | null, usd: number, note: string): RunView {
-      const actor = actorOf(caller);
       store.write((tx) => {
+        const actor = actorOf(caller);
         const at = now();
         const { run } = settle(tx, runId, at);
         const next = recordSpend(run, actor, epoch, usd, at);
         tx.saveRun(next);
-        tx.event(runId, null, "spend", actor.name, `${usd} USD, total ${next.spentUsd}. ${note.slice(0, 500)}`);
+        tx.event(runId, null, "spend", who(caller, actor), `${usd} USD, total ${next.spentUsd}. ${note.slice(0, 500)}`);
         if (next.overBudget && !run.overBudget) tx.event(runId, null, "over_budget", "system", `spent ${next.spentUsd} of ${run.task.limits.maxSpendUsd} USD; further assignment needs the operator`);
       });
       return view(runId);
@@ -266,6 +299,16 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
     sweep(runId: string): RunView {
       store.write((tx) => { settle(tx, runId, now()); });
       return view(runId);
+    },
+
+    // Sweeps every open run, however many exist. One run's failure does not stop the others; failures are returned.
+    sweepOpen(): { swept: number; failed: { runId: string; error: string }[] } {
+      const ids = store.openRunIds();
+      const failed: { runId: string; error: string }[] = [];
+      for (const id of ids) {
+        try { store.write((tx) => { settle(tx, id, now()); }); } catch (e) { failed.push({ runId: id, error: e instanceof Error ? e.message : String(e) }); }
+      }
+      return { swept: ids.length - failed.length, failed };
     },
 
     inspect: (runId: string) => view(runId),

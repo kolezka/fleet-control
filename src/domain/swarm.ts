@@ -46,6 +46,8 @@ export type WorkUnit = {
   commit: string | null;
   // Commit the passing verification ran on. Integration takes exactly this commit.
   verifiedCommit: string | null;
+  // Merge commit on the integration branch, recorded when the coordinator integrates the verified commit.
+  mergeCommit: string | null;
   fixRounds: number;
 };
 
@@ -57,6 +59,9 @@ export type SwarmRun = {
   state: RunState;
   // State the run was in when its coordinator was lost; a transfer resumes exactly there, so no gate is skipped.
   frozenFrom: RunState | null;
+  // The operator names the coordinator and the reviewer. Nobody else can claim either role in this run.
+  coordinatorAgent: string;
+  reviewer: string | null;
   coordinator: Lease | null;
   coordinatorEpoch: number;
   startedAt: string;
@@ -218,19 +223,21 @@ export function dropUnit(run: SwarmRun, unit: WorkUnit, actor: Actor, coordEpoch
   return { ...unit, state: "dropped", lease: null };
 }
 
-export function markIntegrated(run: SwarmRun, unit: WorkUnit, actor: Actor, coordEpoch: number | null, now: Date): WorkUnit {
+export function markIntegrated(run: SwarmRun, unit: WorkUnit, actor: Actor, coordEpoch: number | null, mergeCommit: string, now: Date): WorkUnit {
   requireOpen(run);
   requireCoordinator(run, actor, coordEpoch, now);
   requireSameRun(run, unit);
   if (run.state !== "integrating") throw new SwarmError("state", `run ${run.id} is ${run.state}, not integrating`);
   if (unit.state !== "verified") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}, not verified`);
-  return { ...unit, state: "integrated" };
+  if (!COMMIT.test(mergeCommit)) throw new SwarmError("invalid", "merge commit must be a full 40-character hex id");
+  return { ...unit, state: "integrated", mergeCommit };
 }
 
 // Run-level transitions.
 
 export function claimCoordinator(run: SwarmRun, actor: Actor, now: Date, seconds = DEFAULT_LEASE_SECONDS): SwarmRun {
   if (actor.role !== "coordinator") throw new SwarmError("forbidden", "only a coordinator agent may claim a run");
+  if (actor.name !== run.coordinatorAgent) throw new SwarmError("forbidden", `run ${run.id} is for coordinator ${run.coordinatorAgent}, not ${actor.name}`);
   requireOpen(run);
   if (run.coordinator !== null || run.coordinatorEpoch !== 0) throw new SwarmError("state", `run ${run.id} already had a coordinator; only the operator may transfer it`);
   const problem = budgetProblem(run, actor.name, now);
@@ -271,6 +278,7 @@ export function transferCoordinator(run: SwarmRun, actor: Actor, to: { agent: st
     ...run,
     state: resumed,
     frozenFrom: null,
+    coordinatorAgent: to.agent,
     coordinator: { holder: to.agent, incarnation: to.incarnation, epoch, expiresAt: until(now, seconds) },
     coordinatorEpoch: epoch,
     agents: run.agents.includes(to.agent) ? run.agents : [...run.agents, to.agent],
@@ -300,6 +308,7 @@ export function moveRun(run: SwarmRun, actor: Actor, coordEpoch: number | null, 
   if (!rule.by.includes(actor.role)) throw new SwarmError("forbidden", `${actor.role} may not ${move}`);
   if (!rule.from.includes(run.state)) throw new SwarmError("state", `run ${run.id} is ${run.state}; ${move} needs ${rule.from.join(" or ")}`);
   if (actor.role === "coordinator") requireCoordinator(run, actor, coordEpoch, now);
+  if (actor.role === "reviewer" && actor.name !== run.reviewer) throw new SwarmError("forbidden", `${actor.name} is not the reviewer of run ${run.id}`);
   if (actor.role === "reviewer" && run.agents.includes(actor.name)) throw new SwarmError("forbidden", `${actor.name} worked on run ${run.id} and may not review it`);
   if (move === "start_integration" || move === "request_review") {
     if (!units || units.length === 0) throw new SwarmError("invalid", `${move} needs the run's units`);
@@ -362,7 +371,7 @@ export function validateUnitPlan(runId: string, plan: UnitPlanItem[]): WorkUnit[
     seen.set(id, 2);
   };
   for (const u of plan) visit(u.id);
-  return plan.map((u) => ({ id: u.id, title: u.title, ownedPaths: [...u.ownedPaths], dependsOn: [...u.dependsOn], verify: u.verify, runId, state: "offered", lease: null, epoch: 0, branch: null, commit: null, verifiedCommit: null, fixRounds: 0 }));
+  return plan.map((u) => ({ id: u.id, title: u.title, ownedPaths: [...u.ownedPaths], dependsOn: [...u.dependsOn], verify: u.verify, runId, state: "offered", lease: null, epoch: 0, branch: null, commit: null, verifiedCommit: null, mergeCommit: null, fixRounds: 0 }));
 }
 
 // Units whose dependencies are all integrated or verified may be offered to workers.
@@ -377,9 +386,26 @@ export function pathsOutsideOwnership(unit: Pick<WorkUnit, "ownedPaths">, change
   return changed.filter((f) => !owned.some((o) => f === o || f.startsWith(`${o}/`)));
 }
 
-export function newRun(id: string, task: Task, now: Date): SwarmRun {
+// The operator names the reviewer. It must be someone who has not worked on the run.
+export function setReviewer(run: SwarmRun, actor: Actor, reviewer: string): SwarmRun {
+  if (actor.role !== "operator") throw new SwarmError("forbidden", "only the operator may name the reviewer");
+  requireOpen(run);
+  if (!ID.test(reviewer)) throw new SwarmError("invalid", "reviewer name is not valid");
+  if (reviewer === run.coordinatorAgent || run.agents.includes(reviewer)) throw new SwarmError("forbidden", `${reviewer} works on run ${run.id} and may not review it`);
+  return { ...run, reviewer };
+}
+
+// Ends every live unit lease when a run closes. The work stays outcome_unknown: a stop decides nothing about it.
+export function endLeasesOnClose(run: SwarmRun, units: WorkUnit[]): WorkUnit[] {
+  if (!CLOSED.includes(run.state)) return units;
+  return units.map((u) => (u.state === "leased" || u.state === "running" ? { ...u, state: "outcome_unknown" as const, lease: null } : u));
+}
+
+export function newRun(id: string, task: Task, now: Date, coordinatorAgent: string, reviewer: string | null = null): SwarmRun {
   if (!ID.test(id)) throw new SwarmError("invalid", "run id is not valid");
+  if (!ID.test(coordinatorAgent)) throw new SwarmError("invalid", "coordinator name is not valid");
+  if (reviewer !== null && (!ID.test(reviewer) || reviewer === coordinatorAgent)) throw new SwarmError("invalid", "the reviewer must be a valid name other than the coordinator");
   if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(task.repository)) throw new SwarmError("invalid", "repository must be a https://github.com/<owner>/<repo> URL");
   if (!COMMIT.test(task.baseCommit)) throw new SwarmError("invalid", "base commit must be a full 40-character hex id");
-  return { id, task: { ...task, limits: validateLimits(task.limits) }, state: "decomposing", frozenFrom: null, coordinator: null, coordinatorEpoch: 0, startedAt: iso(now), spentUsd: 0, overBudget: false, agents: [] };
+  return { id, task: { ...task, limits: validateLimits(task.limits) }, state: "decomposing", frozenFrom: null, coordinatorAgent, reviewer, coordinator: null, coordinatorEpoch: 0, startedAt: iso(now), spentUsd: 0, overBudget: false, agents: [] };
 }

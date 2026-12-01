@@ -88,10 +88,7 @@ const commands = new Commands(store.db);
 // outcome_unknown; it never reassigns work.
 const swarm = swarmUseCases(new SwarmStore(store.db));
 setInterval(() => {
-  for (const run of swarm.list(1000)) {
-    if (run.state === "approved" || run.state === "stopped") continue;
-    try { swarm.sweep(run.id); } catch (e) { console.error(`swarm sweep ${run.id}: ${e instanceof Error ? e.message : e}`); }
-  }
+  for (const f of swarm.sweepOpen().failed) console.error(`swarm sweep ${f.runId}: ${f.error}`);
 }, 15_000).unref();
 const unknown = commands.reconcileAfterRestart();
 if (unknown.length) console.warn(`delivery outcome unknown after restart: ${unknown.join(", ")}`);
