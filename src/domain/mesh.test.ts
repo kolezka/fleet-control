@@ -90,3 +90,20 @@ test("a missing, lapsed or re-keyed descriptor is unknown, and only current memb
   expect(keptDescriptors(m, [...held.values(), signed(cap({ host: "ws15" }), A)]).map((d) => d.body.host)).toEqual(["ws4"]);
   expect(hostStatuses(null, held, now)).toEqual([]);
 });
+
+test("key history and retired hosts are checked: rising spans, up to 16, one owner per key, no double listing", () => {
+  const C = key("c"), D = key("d");
+  const ws4 = (history: unknown) => ({ name: "ws4", key: A, url: "https://192.168.50.4:8443/", history });
+  const ws15 = { name: "ws15", key: B, url: "http://192.168.50.15:8080/" };
+  const parse = (hosts: unknown[], retired?: unknown) => kind(() => parseMembership({ ...members(1, hosts), ...(retired === undefined ? {} : { retired }) }));
+  expect(parse([ws4([{ key: C, untilSeq: 3 }, { key: D, untilSeq: 9 }]), ws15])).toBe("ok");
+  expect(parse([ws4([{ key: C, untilSeq: 3 }, { key: D, untilSeq: 3 }]), ws15])).toBe("invalid");
+  expect(parse([ws4([{ key: A, untilSeq: 3 }]), ws15])).toBe("invalid");
+  expect(parse([ws4(Array.from({ length: 17 }, (_, i) => ({ key: key(String.fromCharCode(99 + i)), untilSeq: i + 1 }))), ws15])).toBe("invalid");
+  // An earlier key of ws4 that is ws15's current key, or that a retired host also lists.
+  expect(parse([ws4([{ key: B, untilSeq: 3 }]), ws15])).toBe("invalid");
+  expect(parse([ws4([{ key: C, untilSeq: 3 }]), ws15], [{ name: "ws20", history: [{ key: C, untilSeq: 1 }] }])).toBe("invalid");
+  expect(parse([ws15], [{ name: "ws15", history: [{ key: C, untilSeq: 1 }] }])).toBe("invalid");
+  expect(parse([ws15], [{ name: "ws20", history: [] }])).toBe("invalid");
+  expect(parse([ws15], [{ name: "ws20", history: [{ key: C, untilSeq: 1 }] }])).toBe("ok");
+});

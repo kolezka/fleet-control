@@ -82,6 +82,11 @@ test("a gate decision counts by the operator key's signature, not by the token t
   a.ledger.writable = () => "test: log not writable";
   expect((await gate(a, TOKENS.agent, operatorKey.sign(decision))).status).toBe(503);
   a.ledger.writable = real;
+  // Logging fails inside the move: the move is rolled back with it.
+  const realLog = a.ledger.logGate;
+  a.ledger.logGate = () => { throw new Error("test: log write failed"); };
+  expect((await gate(a, TOKENS.agent, operatorKey.sign(decision))).status).toBe(500);
+  a.ledger.logGate = realLog;
   expect(a.swarm.inspect("r1").run.revision).toBe(run.revision);
   expect((await gate(a, TOKENS.viewer, operatorKey.sign(decision))).status).toBe(403);
   const forged = await gate(a, TOKENS.agent, intruder.sign(decision));

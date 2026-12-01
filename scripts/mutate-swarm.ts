@@ -145,6 +145,8 @@ const targets: Target[] = [
     test: "src/domain/mesh.test.ts",
     mutations: [
       ["membership from any key", "if (signed.signer !== operatorKey) throw", "if (false) throw"],
+      ["key listed for two hosts", "if (o !== undefined && o !== h.name) throw", "if (false) throw"],
+      ["history spans need not rise", "(s.untilSeq as number) <= last)", "false)"],
       ["membership may go backwards", "if (current && next.version <= current.version) throw", "if (false) throw"],
       ["descriptor for another host", "if (member.key !== signed.signer) throw", "if (false) throw"],
       ["descriptor from a non-member", "if (!member) throw new MeshError(\"forbidden\", `${c.host} is not a member`);", ""],
@@ -237,15 +239,25 @@ const targets: Target[] = [
     mutations: [
       ["non-member writes", "if (memberKey(self.name) !== self.signer.publicKey) return", "if (false) return"],
       ["write before recovery", "if (store.cursor(\"own-chain-ready\") !== 1) return", "if (false) return"],
+      ["write a seq the history gives to another key", "if (keyForEntry(deps.membership(), self.name, next) !== self.signer.publicKey) return", "if (false) return"],
+      ["recovery done after a refusal", "if (r.refused.length) failed.push(", "if (false) failed.push("],
+      ["recovery done with pages left", "else if (!r.complete) failed.push(", "else if (false) failed.push("],
       ["recovery done with a peer down", "if (failed.length) return { done: false, appended, failed };", ""],
       ["own chain from peers after recovery", "throw new MeshError(\"fork\", `peer offered", "return \"have\"; throw new MeshError(\"fork\", `peer offered"],
       ["batch continues after refusal", "        break;\n", "\n"],
       ["mirror cursor not saved", "() => store.setCursor(\"swarm\", e.seq)", "() => {}"],
       ["mirror cursor outside transaction", "append(\"swarm.event\", bounded(e), () => store.setCursor(\"swarm\", e.seq));", "append(\"swarm.event\", bounded(e)); store.setCursor(\"swarm\", e.seq);"],
       ["huge detail kept", "if (jsonBytes(e.detail) <= EVENT_DETAIL_BYTES) return e;", "return e;"],
-      ["no paging", "if (r.refused.length || !body.more || !body.entries.length) break;", "break;"],
+      ["no paging", "if (!body.more || !body.entries.length) { out.complete = true; break; }", "out.complete = true; break;"],
       ["one host failure skips the rest", "} catch (e) { errors.push(", "} catch (e) { throw e; errors.push("],
       ["retired hosts not pulled", "...(m.retired ?? []).map((r) => r.name)", ""],
+    ],
+  },
+  {
+    file: "src/application/swarm.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["gate log outside the move transaction", "        record?.();\n      });\n      return view(runId);", "      });\n      record?.();\n      return view(runId);"],
     ],
   },
   {

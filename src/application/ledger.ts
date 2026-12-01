@@ -12,6 +12,8 @@ import type { SwarmEvent } from "../data/swarm.ts";
 export const PAGE = 200;
 // A page is cut at this many bytes (at least one entry), well under the 1 MiB a peer fetch accepts.
 export const PAGE_BYTES = 512 * 1024;
+// Pages per peer per recovery round; a longer chain finishes over later rounds.
+export const RECOVERY_PAGES = 50;
 // Swarm event text whose JSON form is longer than this is kept as an excerpt plus the sha256 of the whole,
 // so a long plan or escaped evidence never makes an entry too big to log and stalls the mirror.
 const EVENT_DETAIL_BYTES = 8 * 1024;
@@ -37,6 +39,9 @@ export function ledgerUseCases(deps: {
   const writable = (): string | null => {
     if (memberKey(self.name) !== self.signer.publicKey) return `${self.name} is not a member under this key; not writing to the log`;
     if (store.cursor("own-chain-ready") !== 1) return `${self.name} has not recovered its own log from peers yet; not writing to the log`;
+    // The membership's key history must hand the next seq to this key, or peers would refuse what we write.
+    const next = (store.head(self.name)?.seq ?? 0) + 1;
+    if (keyForEntry(deps.membership(), self.name, next) !== self.signer.publicKey) return `membership does not give ${self.name}#${next} to this key (check the key history); not writing to the log`;
     return null;
   };
   const append = (type: string, data: unknown, after?: () => void): Signed<LogEntry> => {
@@ -63,15 +68,17 @@ export function ledgerUseCases(deps: {
   };
 
   // Pulls one host's chain from one peer, from where our copy ends. Throws on a fetch or page format failure.
-  const pullHost = async (peerUrl: string, host: string, maxPages: number): Promise<LedgerReceived> => {
-    const out: LedgerReceived = { appended: 0, held: 0, refused: [] };
+  // `complete` is true only when the peer said there is no more and nothing was refused.
+  const pullHost = async (peerUrl: string, host: string, maxPages: number): Promise<LedgerReceived & { complete: boolean }> => {
+    const out: LedgerReceived & { complete: boolean } = { appended: 0, held: 0, refused: [], complete: false };
     for (let page = 0; page < maxPages; page++) {
       const after = store.head(host)?.seq ?? 0;
       const body = (await deps.fetchEntries(new URL(`api/ledger/entries?host=${encodeURIComponent(host)}&after=${after}&limit=${PAGE}`, peerUrl).href)) as { entries?: unknown; more?: unknown } | null;
       if (!body || !Array.isArray(body.entries) || body.entries.length > PAGE || typeof body.more !== "boolean") throw new Error("malformed entries page");
       const r = receive(body.entries);
       out.appended += r.appended; out.held += r.held; out.refused.push(...r.refused);
-      if (r.refused.length || !body.more || !body.entries.length) break;
+      if (r.refused.length) break;
+      if (!body.more || !body.entries.length) { out.complete = true; break; }
     }
     return out;
   };
@@ -106,9 +113,11 @@ export function ledgerUseCases(deps: {
     writable,
     entries: (host: string, afterSeq: number, limit = PAGE) => store.entriesAfter(host, Math.max(0, afterSeq), Math.min(Math.max(1, limit), PAGE), PAGE_BYTES),
 
-    // Recovery of the own chain at start. Asks every peer for this host's entries and keeps the longest
-    // correctly signed, linked chain. It is done when every peer answered; a peer that is down keeps it open,
-    // since that peer may hold the longest copy. The operator can end it with acceptOwnChain.
+    // Recovery of the own chain at start. Asks every peer, one after another, for this host's entries after
+    // what is already held, so the result is the longest correctly signed, linked chain any peer has. It is
+    // done only when every peer gave its whole copy without a refusal; a peer that is down, refuses, or still
+    // has pages left keeps it open for the next round, since that peer may hold more. A peer that is gone for
+    // good is taken out by a new membership.
     async recoverOwnChain(): Promise<{ done: boolean; appended: number; failed: string[] }> {
       if (store.cursor("own-chain-ready") === 1) return { done: true, appended: 0, failed: [] };
       const m = deps.membership();
@@ -116,13 +125,19 @@ export function ledgerUseCases(deps: {
       const failed: string[] = [];
       let appended = 0;
       for (const peer of m.hosts.filter((h) => h.name !== self.name)) {
-        try { appended += (await pullHost(peer.url, self.name, 20)).appended; } catch (e) { failed.push(`${peer.name}: ${e instanceof Error ? e.message : String(e)}`); }
+        try {
+          const r = await pullHost(peer.url, self.name, RECOVERY_PAGES);
+          appended += r.appended;
+          if (r.refused.length) failed.push(`${peer.name}: refused ${r.refused[0]!.what}: ${r.refused[0]!.message}`);
+          else if (!r.complete) failed.push(`${peer.name}: more entries to copy`);
+        } catch (e) { failed.push(`${peer.name}: ${e instanceof Error ? e.message : String(e)}`); }
       }
       if (failed.length) return { done: false, appended, failed };
       store.setCursor("own-chain-ready", 1);
       return { done: true, appended, failed };
     },
-    // The operator's call when a peer that may hold this host's chain is gone for good.
+    // Marks the own chain as recovered without asking peers. For tests and a brand new host set up by hand;
+    // no route calls it.
     acceptOwnChain: () => store.setCursor("own-chain-ready", 1),
 
     // Mirrors swarm events written since the last mirror into the own chain, one entry per event.

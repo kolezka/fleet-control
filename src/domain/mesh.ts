@@ -117,6 +117,15 @@ export function parseMembership(v: unknown): Membership {
       return { name: r.name, history };
     });
   }
+  // Every key, current or earlier, belongs to one host, so no host can sign another host's entries.
+  const owner = new Map<string, string>();
+  for (const h of [...hosts.map((x) => ({ name: x.name, keys: [x.key, ...(x.history ?? []).map((s) => s.key)] })), ...(retired ?? []).map((r) => ({ name: r.name, keys: r.history.map((s) => s.key) }))]) {
+    for (const k of h.keys) {
+      const o = owner.get(k);
+      if (o !== undefined && o !== h.name) throw new MeshError("invalid", `key ${k.slice(0, 8)}… is listed for both ${o} and ${h.name}`);
+      owner.set(k, h.name);
+    }
+  }
   return { kind: "membership", version: m.version, issuedAt: m.issuedAt as string, hosts, ...(retired ? { retired } : {}) };
 }
 

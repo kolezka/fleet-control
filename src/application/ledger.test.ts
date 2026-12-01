@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { LedgerStore } from "../data/ledger.ts";
 import { newKeyPem, signerFromPem, type Signer } from "../data/host-key.ts";
 import type { Membership } from "../domain/mesh.ts";
-import { ledgerUseCases, PAGE, type LedgerUseCases } from "./ledger.ts";
+import { ledgerUseCases, PAGE, RECOVERY_PAGES, type LedgerUseCases } from "./ledger.ts";
 
 const operator = signerFromPem(newKeyPem());
 const ws4 = signerFromPem(newKeyPem());
@@ -141,6 +141,78 @@ test("a host that lost its database takes its chain back from peers before writi
   // After recovery, a peer offering a different own entry is a fork alarm, not a rebuild.
   const other = ws4.sign({ ...fresh.entries("ws4", 0, 1).entries[0]!.body, data: { other: true } });
   expect(fresh.receive([other]).refused[0]?.kind).toBe("fork");
+});
+
+test("recovery is not done while a peer still has pages, refuses an entry, or is down", async () => {
+  const { nodes, make, down } = mesh([["ws4", ws4], ["ws15", ws15]]);
+  for (let i = 0; i < PAGE * 2 + 3; i++) nodes.ws4!.append("note", { i });
+  await nodes.ws15!.pullOnce();
+  const fresh = make("ws4", ws4, new LedgerStore(new Database(":memory:")), false);
+  const realFetch = nodes.ws15!.entries;
+  expect(await fresh.recoverOwnChain()).toMatchObject({ done: true, appended: PAGE * 2 + 3 });
+  // Refusal keeps it open.
+  const other = make("ws4", ws4, new LedgerStore(new Database(":memory:")), false);
+  nodes.ws15!.entries = (h, a, l) => { const p = realFetch(h, a, l); return { ...p, entries: p.entries.map((e, i) => (i === 1 ? { ...e, sig: p.entries[0]!.sig } : e)) }; };
+  const r2 = await other.recoverOwnChain();
+  expect(r2.done).toBe(false);
+  expect(r2.failed[0]).toContain("refused");
+  expect(other.writable()).toContain("has not recovered");
+  nodes.ws15!.entries = realFetch;
+  down.add("ws15");
+  expect((await other.recoverOwnChain()).done).toBe(false);
+  down.delete("ws15");
+  expect((await other.recoverOwnChain()).done).toBe(true);
+  expect(other.head("ws4")).toEqual(nodes.ws15!.head("ws4"));
+});
+
+test("recovery that runs out of pages for a round is not done until a later round finishes", async () => {
+  const { nodes, make } = mesh([["ws4", ws4], ["ws15", ws15]]);
+  const n = RECOVERY_PAGES + 5;
+  for (let i = 0; i < n; i++) nodes.ws4!.append("note", { i });
+  await nodes.ws15!.pullOnce();
+  const fresh = make("ws4", ws4, new LedgerStore(new Database(":memory:")), false);
+  // One entry per page, so one round's page budget cannot cover the chain.
+  const real = nodes.ws15!.entries;
+  nodes.ws15!.entries = (h, a, l) => { const p = real(h, a, l); return { entries: p.entries.slice(0, 1), more: p.entries.length > 1 || p.more }; };
+  const first = await fresh.recoverOwnChain();
+  expect(first).toMatchObject({ done: false, appended: RECOVERY_PAGES, failed: ["ws15: more entries to copy"] });
+  expect(fresh.writable()).toContain("has not recovered");
+  expect(await fresh.recoverOwnChain()).toMatchObject({ done: true, appended: 5 });
+  expect(fresh.head("ws4")!.seq).toBe(n);
+});
+
+test("a host does not write a seq its key history hands to another key", async () => {
+  const { nodes, stores, m, make } = mesh([["ws4", ws4], ["ws15", ws15]]);
+  nodes.ws4!.append("note", { n: 1 });
+  const ws4b = signerFromPem(newKeyPem());
+  // The operator says the old key wrote up to #3, but it wrote only #1.
+  m.current = { ...m.current, version: 2, hosts: [{ name: "ws4", key: ws4b.publicKey, url: url("ws4"), history: [{ key: ws4.publicKey, untilSeq: 3 }] }, { name: "ws15", key: ws15.publicKey, url: url("ws15") }] };
+  const rekeyed = make("ws4", ws4b, stores.ws4);
+  expect(rekeyed.writable()).toContain("does not give ws4#2 to this key");
+  expect(() => rekeyed.append("note", {})).toThrow("does not give ws4#2");
+});
+
+test("a re-keyed host that lost its database recovers its old-key entries, then writes with the new key", async () => {
+  const { nodes, m, make } = mesh([["ws4", ws4], ["ws15", ws15]]);
+  nodes.ws4!.append("note", { n: 1 });
+  nodes.ws4!.append("note", { n: 2 });
+  await nodes.ws15!.pullOnce();
+  const ws4b = signerFromPem(newKeyPem());
+  m.current = { ...m.current, version: 2, hosts: [{ name: "ws4", key: ws4b.publicKey, url: url("ws4"), history: [{ key: ws4.publicKey, untilSeq: 2 }] }, { name: "ws15", key: ws15.publicKey, url: url("ws15") }] };
+  const fresh = make("ws4", ws4b, new LedgerStore(new Database(":memory:")), false);
+  expect(await fresh.recoverOwnChain()).toMatchObject({ done: true, appended: 2 });
+  expect(fresh.append("note", { n: 3 }).signer).toBe(ws4b.publicKey);
+  expect((await nodes.ws15!.pullOnce())[0]).toMatchObject({ ok: true, appended: 1, refused: [] });
+  // The current key may not sign an old seq.
+  const early = make("ws30", signerFromPem(newKeyPem()));
+  expect(early.receive([ws4b.sign(nodes.ws15!.entries("ws4", 0, 1).entries[0]!.body)]).refused[0]?.kind).toBe("forbidden");
+});
+
+test("a brand new host whose peers hold nothing of it becomes ready", async () => {
+  const { make } = mesh([["ws4", ws4], ["ws15", ws15]]);
+  const fresh = make("ws4", ws4, new LedgerStore(new Database(":memory:")), false);
+  expect(await fresh.recoverOwnChain()).toEqual({ done: true, appended: 0, failed: [] });
+  expect(fresh.append("note", {}).body.seq).toBe(1);
 });
 
 test("a re-keyed host's earlier entries stay checkable by a host that joins later", async () => {
