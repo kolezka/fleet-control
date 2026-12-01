@@ -45,9 +45,11 @@ export class MeshStore {
   }
 
   // This host's descriptor sequence. It only rises, also across restarts, so peers never see a reused seq.
-  nextSelfSeq(): number {
+  // After a lost database it continues above any own descriptor that came back from peers.
+  nextSelfSeq(host: string): number {
     return this.db.transaction(() => {
-      this.db.run("INSERT INTO mesh_self (id, seq) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET seq = seq + 1");
+      const held = this.db.query<{ seq: number }, [string]>("SELECT seq FROM mesh_capabilities WHERE host = ?").get(host)?.seq ?? 0;
+      this.db.query("INSERT INTO mesh_self (id, seq) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET seq = max(seq + 1, ?1)").run(held + 1);
       return this.db.query<{ seq: number }, []>("SELECT seq FROM mesh_self WHERE id = 1").get()!.seq;
     }).immediate();
   }

@@ -19,7 +19,14 @@ test("saving membership deletes the rows the caller does not keep, in the same w
   expect(store.capabilities().map((d) => d.body.host)).toEqual(["a"]);
 });
 
-test("the self sequence only rises", () => {
+test("the self sequence only rises, and after a lost database continues above the own descriptor peers returned", () => {
   const store = new MeshStore(new Database(":memory:"));
-  expect([store.nextSelfSeq(), store.nextSelfSeq(), store.nextSelfSeq()]).toEqual([1, 2, 3]);
+  expect([store.nextSelfSeq("a"), store.nextSelfSeq("a"), store.nextSelfSeq("a")]).toEqual([1, 2, 3]);
+  const fresh = new MeshStore(new Database(":memory:"));
+  fresh.saveCapability(c("a", 348), () => true);
+  fresh.saveCapability(c("b", 900), () => true);
+  expect([fresh.nextSelfSeq("a"), fresh.nextSelfSeq("a")]).toEqual([349, 350]);
+  // A database restored from an older copy already has a self row, below what peers hold.
+  store.saveCapability(c("a", 500), () => true);
+  expect(store.nextSelfSeq("a")).toBe(501);
 });

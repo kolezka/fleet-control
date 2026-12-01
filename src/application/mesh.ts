@@ -74,7 +74,7 @@ export function meshUseCases(deps: { store: MeshStore; operatorKey: string; self
       if (!me) throw new MeshError("forbidden", `${self.name} is not in the membership`);
       if (me.key !== self.signer.publicKey) throw new MeshError("forbidden", `membership lists another key for ${self.name}`);
       const at = now();
-      const body: Capability = { kind: "capability", host: self.name, seq: store.nextSelfSeq(), issuedAt: at.toISOString(), expiresAt: new Date(at.getTime() + DESCRIPTOR_TTL_SECONDS * 1000).toISOString(), ...deps.describe() };
+      const body: Capability = { kind: "capability", host: self.name, seq: store.nextSelfSeq(self.name), issuedAt: at.toISOString(), expiresAt: new Date(at.getTime() + DESCRIPTOR_TTL_SECONDS * 1000).toISOString(), ...deps.describe() };
       const doc = self.signer.sign(body);
       const r = receive([doc]);
       if (r.refused.length) throw new MeshError(r.refused[0]!.kind === "error" ? "invalid" : r.refused[0]!.kind as MeshError["kind"], `own descriptor refused: ${r.refused[0]!.message}`);

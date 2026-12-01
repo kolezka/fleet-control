@@ -261,6 +261,14 @@ const targets: Target[] = [
     ],
   },
   {
+    file: "src/data/mesh.ts",
+    test: "src/data/mesh.test.ts",
+    mutations: [
+      ["self seq ignores returned own descriptor", "seq = max(seq + 1, ?1)", "seq = seq + 1"],
+      ["self seq starts at returned descriptor", "SELECT seq FROM mesh_capabilities WHERE host = ?\").get(host)?.seq ?? 0;", "SELECT 0 AS seq\").get()?.seq ?? 0;"],
+    ],
+  },
+  {
     file: "src/data/ledger.ts",
     test: "src/application/ledger.test.ts",
     mutations: [
