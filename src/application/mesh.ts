@@ -12,7 +12,7 @@ export type Received = { accepted: string[]; refused: { what: string; kind: Mesh
 export const MAX_SNAPSHOT_DOCS = 1 + 64;
 export type PeerOutcome = { host: string; ok: boolean; error: string } & Received;
 
-export function meshUseCases(deps: { store: MeshStore; operatorKey: string; self: { name: string; signer: Signer }; describe: Describe; fetchSnapshot: FetchSnapshot; now?: () => Date }) {
+export function meshUseCases(deps: { store: MeshStore; operatorKey: string; self: { name: string; signer: Signer }; describe: Describe; fetchSnapshot: FetchSnapshot; seeds?: string[]; now?: () => Date }) {
   const { store, operatorKey, self } = deps;
   const now = deps.now ?? (() => new Date());
   // A stored membership counts only while the configured operator key signed it, so rotating that key retires
@@ -97,7 +97,9 @@ export function meshUseCases(deps: { store: MeshStore; operatorKey: string; self
     // One gossip round: pull every other member's snapshot. A failed peer is reported, not fatal.
     async gossipOnce(): Promise<PeerOutcome[]> {
       const m = membership();
-      const peers = (m?.hosts ?? []).filter((h) => h.name !== self.name);
+      // Without a membership a host knows no members; it asks the seed URLs it was given. What they send is
+      // verified like anything else, so a seed is a place to look, not a source of trust.
+      const peers = m ? m.hosts.filter((h) => h.name !== self.name) : (deps.seeds ?? []).map((url) => ({ name: `seed ${url}`, url }));
       return Promise.all(peers.map(async (h): Promise<PeerOutcome> => {
         try {
           const body = (await deps.fetchSnapshot(new URL("api/mesh/snapshot", h.url).href)) as { docs?: unknown } | null;

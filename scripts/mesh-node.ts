@@ -30,6 +30,7 @@ const mesh = meshUseCases({
   self: { name: settings.name, signer },
   describe: () => ({ harnesses: settings.harnesses, models: settings.models, maxAgents: settings.maxAgents, runningAgents: 0 }),
   fetchSnapshot: snapshotFetcher(peerToken),
+  seeds: settings.seeds,
 });
 const fleet = { screen: async () => "", status: async () => ({ sessions: [] }) } as never;
 const server = serve({ fleet, store, control: { commands, deliverer: new Deliverer(commands, async () => ({ exitCode: 1, stdout: "", stderr: "no fleet on a mesh node" })), mesh } }, Number(portArg), {

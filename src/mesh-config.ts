@@ -10,6 +10,7 @@ export type MeshSettings = {
   models: string[];
   maxAgents: number;
   gossipSeconds: number;
+  seeds: string[]; // service URLs to pull from while this host holds no membership
 };
 
 const list = (v: string | undefined) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -27,6 +28,12 @@ export function meshSettingsFromEnv(env: Record<string, string | undefined>): Me
   const gossipSeconds = Number(env.FLEET_CONTROL_MESH_GOSSIP_SECONDS ?? "15");
   // Below the 60 s descriptor lifetime with room for a missed round, so a live host does not flicker to unknown.
   if (!Number.isSafeInteger(gossipSeconds) || gossipSeconds < 6 || gossipSeconds > 25) throw new Error("FLEET_CONTROL_MESH_GOSSIP_SECONDS must be 6-25");
+  const seeds = list(env.FLEET_CONTROL_MESH_SEEDS).map((s) => {
+    let u: URL;
+    try { u = new URL(s); } catch { throw new Error(`FLEET_CONTROL_MESH_SEEDS: ${s} is not a URL`); }
+    if (!/^https?:$/.test(u.protocol) || u.username || u.password) throw new Error(`FLEET_CONTROL_MESH_SEEDS: ${s} must be http(s) without credentials`);
+    return u.origin + "/";
+  });
   const peerTokenFile = env.FLEET_CONTROL_MESH_PEER_TOKEN_FILE?.trim() || null;
-  return { name, keyFile, operatorKey, peerTokenFile, harnesses: list(env.FLEET_CONTROL_MESH_HARNESSES), models: list(env.FLEET_CONTROL_MESH_MODELS), maxAgents, gossipSeconds };
+  return { name, keyFile, operatorKey, peerTokenFile, harnesses: list(env.FLEET_CONTROL_MESH_HARNESSES), models: list(env.FLEET_CONTROL_MESH_MODELS), maxAgents, gossipSeconds, seeds };
 }

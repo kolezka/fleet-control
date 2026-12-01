@@ -128,3 +128,17 @@ test("a peer sending more documents than a mesh holds is refused as a whole", as
   uc.receive([membershipDoc(1, [["ws4", ws4], ["ws15", ws15]])]);
   expect(await uc.gossipOnce()).toEqual([{ host: "ws15", ok: false, error: "snapshot has 66 documents, more than 65", accepted: [], refused: [] }]);
 });
+
+test("a host without membership pulls only its seeds, and stops once it has a membership", async () => {
+  const asked: string[] = [];
+  const { uc: a } = node("ws4", ws4);
+  a.receive([membershipDoc(1, [["ws4", ws4], ["ws15", ws15]])]);
+  a.publishSelf();
+  const b = meshUseCases({ store: new MeshStore(new Database(":memory:")), operatorKey: operator.publicKey, self: { name: "ws15", signer: ws15 }, describe: () => ({ harnesses: [], models: [], maxAgents: 0, runningAgents: 0 }),
+    fetchSnapshot: async (url) => { asked.push(url); return a.snapshot(); }, seeds: ["http://seed.example:4871/"], now: () => new Date(Date.UTC(2026, 11, 1, 10)) });
+  const first = await b.gossipOnce();
+  expect(asked).toEqual(["http://seed.example:4871/api/mesh/snapshot"]);
+  expect(first[0]!.accepted).toEqual(["membership v1", "capability ws4#1"]);
+  await b.gossipOnce();
+  expect(asked.at(-1)).toBe("http://10.0.0.1:4871/api/mesh/snapshot");
+});

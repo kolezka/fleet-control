@@ -215,6 +215,7 @@ const meshSetup = () => {
     self: { name: settings.name, signer },
     describe: () => ({ harnesses: settings.harnesses, models: settings.models, maxAgents: settings.maxAgents, runningAgents: (agentStore?.list() ?? []).filter((a) => keepsFleetRow(a.state)).length }),
     fetchSnapshot: snapshotFetcher(peerToken),
+    seeds: settings.seeds,
   });
   console.log(`mesh on as ${settings.name}, host key ${signer.publicKey}`);
   let running = false;

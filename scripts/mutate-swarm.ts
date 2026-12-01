@@ -183,6 +183,7 @@ const targets: Target[] = [
       ["publish under a rotated key", "if (me.key !== self.signer.publicKey) throw", "if (false) throw"],
       ["snapshot relays lapsed descriptors", ".filter((c) => Date.parse(c.body.expiresAt) > t)", ""],
       ["stored membership from an old operator key", "return m && m.signer === operatorKey ? m : null;", "return m;"],
+      ["seeds ignored", ": (deps.seeds ?? []).map((url) => ({ name: `seed ${url}`, url }));", ": [];"],
       ["snapshot size unbounded", "if (body.docs.length > MAX_SNAPSHOT_DOCS) return", "if (false) return"],
       ["peer failure is fatal", "return { host: h.name, ok: false, error: e instanceof Error ? e.message : String(e), accepted: [], refused: [] };", "throw e;"],
     ],
