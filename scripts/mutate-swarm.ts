@@ -1,68 +1,106 @@
-// Mutation control for src/domain/swarm.ts: removes one guard at a time and requires the unchanged tests to fail.
-// Usage: bun scripts/mutate-swarm.ts. Restores the source after every mutation and checks it byte for byte.
-const path = new URL("../src/domain/swarm.ts", import.meta.url).pathname;
-const original = await Bun.file(path).text();
+// Mutation control for the swarm rules: removes one guard at a time and requires the unchanged tests to fail.
+// Usage: bun scripts/mutate-swarm.ts. Restores every source after each mutation and checks it byte for byte.
+const root = new URL("..", import.meta.url).pathname;
 
-const mutations: Array<[string, string, string]> = [
-  ["epoch check", "if (epoch !== lease.epoch) throw", "if (false) throw"],
-  ["incarnation check", "actor.name !== lease.holder || actor.incarnation !== lease.incarnation", "actor.name !== lease.holder"],
-  ["unit lease expiry check", "if (!leaseLive(lease, now)) throw new SwarmError(\"lease_expired\", `unit", "if (false) throw new SwarmError(\"lease_expired\", `unit"],
-  ["expiry requeues", "state: \"outcome_unknown\" as const, lease: null", "state: \"offered\" as const, lease: null"],
-  ["epoch does not rise", "const epoch = unit.epoch + 1;", "const epoch = unit.epoch;"],
-  ["coordinator reclaim allowed", "if (run.coordinator !== null || run.coordinatorEpoch !== 0) throw", "if (run.coordinator !== null) throw"],
-  ["non-operator transfer", "if (actor.role !== \"operator\") throw new SwarmError(\"forbidden\", \"only the operator may transfer", "if (false) throw new SwarmError(\"forbidden\", \"only the operator may transfer"],
-  ["no freeze", "return { ...run, state: \"frozen\", frozenFrom: run.state, coordinator: null };", "return run;"],
-  ["transfer skips gate", "run.state === \"frozen\" ? run.frozenFrom ?? \"running\" : run.state", "run.state === \"frozen\" ? \"running\" : run.state"],
-  ["coordinator budget bypass", "if (problem && actor.role !== \"operator\") throw", "if (false) throw"],
-  ["approval by coordinator", "approve: { from: [\"awaiting_approval\"], to: \"approved\", by: [\"operator\"] }", "approve: { from: [\"awaiting_approval\"], to: \"approved\", by: [\"operator\", \"coordinator\"] }"],
-  ["self review", "if (actor.role === \"reviewer\" && run.agents.includes(actor.name)) throw", "if (false) throw"],
-  ["integration before verification", "if (open.length) throw", "if (false) throw"],
-  ["integration without units", "if (!units || units.length === 0) throw", "if (false) throw"],
-  ["foreign units in integration", "if (foreign.length) throw", "if (false) throw"],
-  ["overlap check", "if (owner !== u.id && (q === norm", "if (false && (q === norm"],
-  ["limit ceiling", "if (n > ceiling[key]) throw", "if (false) throw"],
-  ["fix round limit", "if (unit.fixRounds >= run.task.limits.maxFixRounds && actor.role !== \"operator\") throw", "if (false) throw"],
-  ["drop while leased", "if (unit.lease && leaseLive(unit.lease, now)) throw", "if (false) throw"],
-  ["lease seconds bound", "if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_LEASE_SECONDS) throw", "if (false) throw"],
-  ["coordinator epoch", "if (epoch !== c.epoch) throw new SwarmError(\"stale_epoch\", `run ${run.id}: epoch ${epoch} does not match coordinator epoch ${c.epoch}`);\n  if (!leaseLive(c, now)) throw new SwarmError(\"lease_expired\", `coordinator lease of run", "if (!leaseLive(c, now)) throw new SwarmError(\"lease_expired\", `coordinator lease of run"],
-  ["closed run writes", "if (CLOSED.includes(run.state)) throw", "if (false) throw"],
-  ["same run check", "if (unit.runId !== run.id) throw", "if (false) throw"],
-  ["verify commit binding", "if (commit !== unit.commit) throw", "if (false) throw"],
-  ["assign unit state", "if (unit.state !== \"offered\" && unit.state !== \"outcome_unknown\") throw", "if (false) throw"],
-  ["verify needs submitted", "if (unit.state !== \"submitted\") throw", "if (false) throw"],
-  ["assign needs running run", "if (run.state !== \"running\") throw new SwarmError(\"state\", `run ${run.id} is ${run.state}, not running`);\n  const unit", "const unit"],
-  ["dependency wait", "if (waiting.length) throw", "if (false) throw"],
-  ["only coordinator claims", "if (actor.role !== \"coordinator\") throw new SwarmError(\"forbidden\", \"only a coordinator agent", "if (false) throw new SwarmError(\"forbidden\", \"only a coordinator agent"],
-  ["renew holder check", "if (actor.name !== c.holder || actor.incarnation !== c.incarnation) throw new SwarmError(\"forbidden\", `${actor.name} is not the coordinator`);", ""],
-  ["renew expiry check", "if (!leaseLive(c, now)) throw new SwarmError(\"lease_expired\", `coordinator lease expired", "if (false) throw new SwarmError(\"lease_expired\", `coordinator lease expired"],
-  ["submit keeps lease", "branch, commit, verifiedCommit: null, lease: null", "branch, commit, verifiedCommit: null"],
-  ["over budget flag", "overBudget: run.overBudget || spentUsd > run.task.limits.maxSpendUsd", "overBudget: run.overBudget"],
-  ["spend unfenced", "export function recordSpend(run: SwarmRun, actor: Actor, coordEpoch: number | null, usd: number, now: Date): SwarmRun {\n  requireCoordinator(run, actor, coordEpoch, now);", "export function recordSpend(run: SwarmRun, actor: Actor, coordEpoch: number | null, usd: number, now: Date): SwarmRun {"],
-  ["closed run keeps coordinator", "{ ...next, coordinator: null, frozenFrom: null }", "next"],
-  ["branch validation", "if (!BRANCH.test(branch) || branch.includes(\"..\") || branch.startsWith(\"/\") || branch.startsWith(\"-\")) throw", "if (false) throw"],
-  ["parent path in plan", "if (!p || p.startsWith(\"/\") || p.split(\"/\").includes(\"..\")) throw", "if (false) throw"],
+type Target = { file: string; test: string; mutations: Array<[string, string, string]> };
+
+const targets: Target[] = [
+  {
+    file: "src/domain/swarm.ts",
+    test: "src/domain/swarm.test.ts",
+    mutations: [
+      ["epoch check", "if (epoch !== lease.epoch) throw", "if (false) throw"],
+      ["incarnation check", "actor.name !== lease.holder || actor.incarnation !== lease.incarnation", "actor.name !== lease.holder"],
+      ["unit lease expiry check", "if (!leaseLive(lease, now)) throw new SwarmError(\"lease_expired\", `unit", "if (false) throw new SwarmError(\"lease_expired\", `unit"],
+      ["expiry requeues", "state: \"outcome_unknown\" as const, lease: null", "state: \"offered\" as const, lease: null"],
+      ["epoch does not rise", "const epoch = unit.epoch + 1;", "const epoch = unit.epoch;"],
+      ["coordinator reclaim allowed", "if (run.coordinator !== null || run.coordinatorEpoch !== 0) throw", "if (run.coordinator !== null) throw"],
+      ["non-operator transfer", "if (actor.role !== \"operator\") throw new SwarmError(\"forbidden\", \"only the operator may transfer", "if (false) throw new SwarmError(\"forbidden\", \"only the operator may transfer"],
+      ["no freeze", "return { ...run, state: \"frozen\", frozenFrom: run.state, coordinator: null };", "return run;"],
+      ["transfer skips gate", "run.state === \"frozen\" ? run.frozenFrom ?? \"running\" : run.state", "run.state === \"frozen\" ? \"running\" : run.state"],
+      ["coordinator budget bypass", "if (problem && actor.role !== \"operator\") throw", "if (false) throw"],
+      ["approval by coordinator", "approve: { from: [\"awaiting_approval\"], to: \"approved\", by: [\"operator\"] }", "approve: { from: [\"awaiting_approval\"], to: \"approved\", by: [\"operator\", \"coordinator\"] }"],
+      ["self review", "if (actor.role === \"reviewer\" && run.agents.includes(actor.name)) throw", "if (false) throw"],
+      ["integration before verification", "if (open.length) throw", "if (false) throw"],
+      ["integration without units", "if (!units || units.length === 0) throw", "if (false) throw"],
+      ["foreign units in integration", "if (foreign.length) throw", "if (false) throw"],
+      ["overlap check", "if (owner !== u.id && (q === norm", "if (false && (q === norm"],
+      ["limit ceiling", "if (n > ceiling[key]) throw", "if (false) throw"],
+      ["fix round limit", "if (unit.fixRounds >= run.task.limits.maxFixRounds && actor.role !== \"operator\") throw", "if (false) throw"],
+      ["drop while leased", "if (unit.lease && leaseLive(unit.lease, now)) throw", "if (false) throw"],
+      ["lease seconds bound", "if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_LEASE_SECONDS) throw", "if (false) throw"],
+      ["coordinator epoch", "if (epoch !== c.epoch) throw new SwarmError(\"stale_epoch\", `run ${run.id}: epoch ${epoch} does not match coordinator epoch ${c.epoch}`);\n  if (!leaseLive(c, now)) throw new SwarmError(\"lease_expired\", `coordinator lease of run", "if (!leaseLive(c, now)) throw new SwarmError(\"lease_expired\", `coordinator lease of run"],
+      ["closed run writes", "if (CLOSED.includes(run.state)) throw", "if (false) throw"],
+      ["same run check", "if (unit.runId !== run.id) throw", "if (false) throw"],
+      ["verify commit binding", "if (commit !== unit.commit) throw", "if (false) throw"],
+      ["assign unit state", "if (unit.state !== \"offered\" && unit.state !== \"outcome_unknown\") throw", "if (false) throw"],
+      ["verify needs submitted", "if (unit.state !== \"submitted\") throw", "if (false) throw"],
+      ["assign needs running run", "if (run.state !== \"running\") throw new SwarmError(\"state\", `run ${run.id} is ${run.state}, not running`);\n  const unit", "const unit"],
+      ["dependency wait", "if (waiting.length) throw", "if (false) throw"],
+      ["only coordinator claims", "if (actor.role !== \"coordinator\") throw new SwarmError(\"forbidden\", \"only a coordinator agent", "if (false) throw new SwarmError(\"forbidden\", \"only a coordinator agent"],
+      ["renew holder check", "if (actor.name !== c.holder || actor.incarnation !== c.incarnation) throw new SwarmError(\"forbidden\", `${actor.name} is not the coordinator`);", ""],
+      ["renew expiry check", "if (!leaseLive(c, now)) throw new SwarmError(\"lease_expired\", `coordinator lease expired", "if (false) throw new SwarmError(\"lease_expired\", `coordinator lease expired"],
+      ["submit keeps lease", "branch, commit, verifiedCommit: null, lease: null", "branch, commit, verifiedCommit: null"],
+      ["over budget flag", "overBudget: run.overBudget || spentUsd > run.task.limits.maxSpendUsd", "overBudget: run.overBudget"],
+      ["spend unfenced", "export function recordSpend(run: SwarmRun, actor: Actor, coordEpoch: number | null, usd: number, now: Date): SwarmRun {\n  requireCoordinator(run, actor, coordEpoch, now);", "export function recordSpend(run: SwarmRun, actor: Actor, coordEpoch: number | null, usd: number, now: Date): SwarmRun {"],
+      ["closed run keeps coordinator", "{ ...next, coordinator: null, frozenFrom: null }", "next"],
+      ["branch validation", "if (!BRANCH.test(branch) || branch.includes(\"..\") || branch.startsWith(\"/\") || branch.startsWith(\"-\")) throw", "if (false) throw"],
+      ["parent path in plan", "if (!p || p.startsWith(\"/\") || p.split(\"/\").includes(\"..\")) throw", "if (false) throw"],
+    ],
+  },
+  {
+    file: "src/data/swarm.ts",
+    test: "src/application/swarm.test.ts",
+    mutations: [
+      ["old incarnation stays active", "this.db.query(\"UPDATE swarm_incarnations SET active = 0 WHERE agent = ? AND active = 1\").run(agent);", "this.db.query(\"DROP INDEX IF EXISTS swarm_one_active_incarnation\").run();"],
+      ["token not checked", "WHERE id = ? AND agent = ? AND token_hash = ? AND active = 1\").get(incarnation, agent, digest(token))", "WHERE id = ? AND agent = ? AND ? <> '' AND active = 1\").get(incarnation, agent, digest(token))"],
+      ["no transaction", "return this.db.transaction(() => fn(tx)).immediate();", "return fn(tx);"],
+    ],
+  },
+  {
+    file: "src/application/swarm.ts",
+    test: "src/application/swarm.test.ts",
+    mutations: [
+      ["operator check", "if (caller.kind !== \"operator\") throw new SwarmError(\"forbidden\", \"only the operator may do this\");", ""],
+      ["incarnation not checked", "if (!store.activeIncarnation(c.agent, c.incarnation, c.token)) throw", "if (false) throw"],
+      ["sweep does not expire", "const after = expireLeases(before, at);", "const after = before;"],
+      ["sweep does not freeze", "const frozen = freezeIfCoordinatorLost(run, at);", "const frozen = run;"],
+      ["reject keeps units", "if (move === \"reject_decomposition\") for (const u of units) if (u.state !== \"dropped\") tx.saveUnit({ ...u, state: \"dropped\" });", ""],
+      ["reused unit ids", "if (clash) throw", "if (false) throw"],
+      ["no over_budget event", "if (next.overBudget && !run.overBudget) tx.event(", "if (false) tx.event("],
+    ],
+  },
 ];
 
 let failures = 0;
-try {
-  for (const [name, from, to] of mutations) {
-    if (original.split(from).length !== 2) {
-      console.log(`SETUP-FAIL ${name}: pattern found ${original.split(from).length - 1} times`);
-      failures++;
-      continue;
+for (const t of targets) {
+  const path = `${root}${t.file}`;
+  const original = await Bun.file(path).text();
+  try {
+    for (const [name, from, to] of t.mutations) {
+      const count = original.split(from).length - 1;
+      if (count !== 1) {
+        console.log(`SETUP-FAIL ${t.file} ${name}: pattern found ${count} times`);
+        failures++;
+        continue;
+      }
+      await Bun.write(path, original.replace(from, to));
+      const proc = Bun.spawnSync(["bun", "test", t.test], { cwd: root, stdout: "pipe", stderr: "pipe" });
+      const out = proc.stdout.toString() + proc.stderr.toString();
+      const failed = [...new Set((out.match(/^\(fail\) .*$/gm) ?? []).map((l) => l.replace(/ \[[\d.]+ms\]$/, "")))];
+      if (proc.exitCode === 0) {
+        console.log(`SURVIVED ${t.file} ${name} (exit 0)`);
+        failures++;
+      } else if (!failed.length) {
+        console.log(`NO-ASSERTION ${t.file} ${name} (exit ${proc.exitCode}): failed outside a test, likely setup`);
+        failures++;
+      } else console.log(`KILLED ${t.file} ${name} (exit ${proc.exitCode}): ${failed.join(" | ")}`);
     }
-    await Bun.write(path, original.replace(from, to));
-    const proc = Bun.spawnSync(["bun", "test", "src/domain/swarm.test.ts"], { cwd: new URL("..", import.meta.url).pathname, stdout: "pipe", stderr: "pipe" });
-    const out = proc.stdout.toString() + proc.stderr.toString();
-    const failed = (out.match(/^\(fail\) .*$/gm) ?? []).map((l) => l.replace(/ \[[\d.]+ms\]$/, ""));
-    if (proc.exitCode === 0) {
-      console.log(`SURVIVED ${name} (exit 0)`);
-      failures++;
-    } else console.log(`KILLED ${name} (exit ${proc.exitCode}): ${failed.join(" | ")}`);
+  } finally {
+    await Bun.write(path, original);
   }
-} finally {
-  await Bun.write(path, original);
+  const restored = await Bun.file(path).text();
+  if (restored !== original) failures++;
+  console.log(restored === original ? `${t.file} restored byte for byte` : `${t.file} NOT RESTORED`);
 }
-const restored = await Bun.file(path).text();
-console.log(restored === original ? "source restored byte for byte" : "SOURCE NOT RESTORED");
-process.exit(failures || restored !== original ? 1 : 0);
+process.exit(failures ? 1 : 0);

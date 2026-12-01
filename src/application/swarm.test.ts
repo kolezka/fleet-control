@@ -1,0 +1,182 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { SwarmStore } from "../data/swarm.ts";
+import { type Task, SwarmError } from "../domain/swarm.ts";
+import { type SwarmCaller, swarmUseCases } from "./swarm.ts";
+
+const SHA = "a".repeat(40);
+const SHA2 = "b".repeat(40);
+const task: Task = { id: "t1", title: "fixture", acceptance: ["tests pass"], repository: "https://github.com/kolezka/spiderfoottoe", baseCommit: SHA, labels: [], limits: { maxAgents: 5, maxWallHours: 48, maxSpendUsd: 1000, maxFixRounds: 2 } };
+const op: SwarmCaller = { kind: "operator", name: "owner" };
+
+function setup() {
+  let clock = new Date("2026-12-01T08:00:00Z");
+  const db = new Database(":memory:");
+  const store = new SwarmStore(db, () => clock);
+  const uc = swarmUseCases(store, () => clock);
+  const agent = (role: "coordinator" | "worker" | "reviewer", name: string) => {
+    const c = uc.startIncarnation(op, name);
+    return { kind: "agent", role, credential: { agent: name, incarnation: c.incarnation, token: c.token } } as const satisfies SwarmCaller;
+  };
+  const tick = (s: number) => { clock = new Date(clock.getTime() + s * 1000); };
+  return { db, store, uc, agent, tick };
+}
+
+const kind = (fn: () => unknown) => {
+  try {
+    fn();
+  } catch (e) {
+    if (e instanceof SwarmError) return e.kind;
+    throw e;
+  }
+  return "ok";
+};
+
+function runningRun() {
+  const s = setup();
+  const coord = s.agent("coordinator", "coord");
+  s.uc.createRun(op, { runId: "r1", task });
+  s.uc.claimCoordinator(coord, "r1", 600);
+  s.uc.proposeDecomposition(coord, "r1", 1, [
+    { id: "u1", title: "a", ownedPaths: ["src/a"], dependsOn: [], verify: "bun test src/a" },
+    { id: "u2", title: "b", ownedPaths: ["src/b"], dependsOn: [], verify: "bun test src/b" },
+  ]);
+  s.uc.move(op, "r1", "approve_decomposition", null);
+  return { ...s, coord };
+}
+
+describe("swarm use cases over SQLite", () => {
+  test("happy path: assign, run, submit, verify, integrate, review, approve", () => {
+    const { uc, agent, coord } = runningRun();
+    const w1 = agent("worker", "w1");
+    const w2 = agent("worker", "w2");
+    uc.assign(coord, "r1", "u1", 1, { agent: "w1", incarnation: w1.credential.incarnation });
+    uc.assign(coord, "r1", "u2", 1, { agent: "w2", incarnation: w2.credential.incarnation });
+    for (const [w, id] of [[w1, "u1"], [w2, "u2"]] as const) {
+      uc.start(w, "r1", id, 1);
+      uc.submit(w, "r1", id, 1, `${w.credential.agent}/${id}`, SHA2, "bun test: 3 pass");
+      uc.verify(coord, "r1", id, 1, SHA2, true, "reran: 3 pass");
+    }
+    uc.move(coord, "r1", "start_integration", 1);
+    uc.integrate(coord, "r1", "u1", 1, SHA);
+    uc.integrate(coord, "r1", "u2", 1, SHA);
+    uc.move(coord, "r1", "request_review", 1);
+    const rev = agent("reviewer", "rev");
+    uc.move(rev, "r1", "review_passed", null, "no findings");
+    const done = uc.move(op, "r1", "approve", null);
+    expect(done.run.state).toBe("approved");
+    expect(done.run.coordinator).toBeNull();
+    expect(uc.events(0, 100, "r1").map((e) => e.kind)).toContain("approve");
+  });
+
+  test("a restarted agent gets a new incarnation and the old token stops working", () => {
+    const { uc, agent, coord } = runningRun();
+    const w1 = agent("worker", "w1");
+    uc.assign(coord, "r1", "u1", 1, { agent: "w1", incarnation: w1.credential.incarnation });
+    uc.start(w1, "r1", "u1", 1);
+    const w1b = agent("worker", "w1");
+    expect(kind(() => uc.heartbeat(w1, "r1", "u1", 1))).toBe("forbidden");
+    // The new incarnation does not inherit the old lease either.
+    expect(kind(() => uc.heartbeat(w1b, "r1", "u1", 1))).toBe("forbidden");
+    expect(kind(() => uc.start({ ...w1b, credential: { ...w1b.credential, token: "forged" } }, "r1", "u1", 1))).toBe("forbidden");
+  });
+
+  test("the lease holder's own incarnation with a wrong token is refused", () => {
+    const { uc, agent, coord } = runningRun();
+    const w1 = agent("worker", "w1");
+    uc.assign(coord, "r1", "u1", 1, { agent: "w1", incarnation: w1.credential.incarnation });
+    expect(kind(() => uc.start({ ...w1, credential: { ...w1.credential, token: "forged" } }, "r1", "u1", 1))).toBe("forbidden");
+    expect(uc.start(w1, "r1", "u1", 1).state).toBe("running");
+  });
+
+  test("only the operator starts incarnations and creates runs", () => {
+    const { uc, coord } = runningRun();
+    expect(kind(() => uc.startIncarnation(coord, "x"))).toBe("forbidden");
+    expect(kind(() => uc.createRun(coord, { runId: "r2", task }))).toBe("forbidden");
+    expect(kind(() => uc.startIncarnation(op, "bad name"))).toBe("invalid");
+  });
+
+  test("an expired lease is persisted as outcome_unknown and never reoffered by the sweep", () => {
+    const { uc, agent, coord, tick } = runningRun();
+    const w1 = agent("worker", "w1");
+    uc.assign(coord, "r1", "u1", 1, { agent: "w1", incarnation: w1.credential.incarnation, seconds: 30 });
+    tick(31);
+    const v = uc.sweep("r1");
+    expect(v.units.find((u) => u.id === "u1")!.state).toBe("outcome_unknown");
+    expect(v.ready).toEqual(["u2"]);
+    tick(3600);
+    expect(uc.sweep("r1").units.find((u) => u.id === "u1")!.state).toBe("outcome_unknown");
+    expect(uc.events(0, 100, "r1").filter((e) => e.kind === "outcome_unknown").length).toBe(1);
+  });
+
+  test("a lost coordinator freezes the run; the operator transfer resumes it", () => {
+    const { uc, agent, tick } = runningRun();
+    tick(601);
+    expect(uc.sweep("r1").run.state).toBe("frozen");
+    const c2 = agent("coordinator", "coord2");
+    expect(kind(() => uc.claimCoordinator(c2, "r1"))).toBe("state");
+    const v = uc.transferCoordinator(op, "r1", { agent: "coord2", incarnation: c2.credential.incarnation });
+    expect(v.run.state).toBe("running");
+    expect(v.run.coordinatorEpoch).toBe(2);
+    expect(kind(() => uc.assign(c2, "r1", "u1", 1, { agent: "w", incarnation: "w" }))).toBe("stale_epoch");
+    expect(uc.assign(c2, "r1", "u1", 2, { agent: "w", incarnation: "w" }).units.find((u) => u.id === "u1")!.state).toBe("leased");
+  });
+
+  test("a failed write leaves no partial state", () => {
+    const { uc, coord, store } = runningRun();
+    const before = JSON.stringify(store.units("r1"));
+    const seqBefore = uc.events(0, 1000, "r1").length;
+    expect(kind(() => uc.assign(coord, "r1", "u1", 7, { agent: "w", incarnation: "w" }))).toBe("stale_epoch");
+    expect(JSON.stringify(store.units("r1"))).toBe(before);
+    expect(uc.events(0, 1000, "r1").length).toBe(seqBefore);
+  });
+
+  test("a refused write also rolls back the expiry it settled first", () => {
+    const { uc, coord, agent, store, tick } = runningRun();
+    const w1 = agent("worker", "w1");
+    uc.assign(coord, "r1", "u1", 1, { agent: "w1", incarnation: w1.credential.incarnation, seconds: 30 });
+    tick(31);
+    const before = JSON.stringify(store.units("r1"));
+    const seqBefore = uc.events(0, 1000, "r1").length;
+    // settle() marks u1 outcome_unknown inside the transaction, then the stale epoch is refused.
+    expect(kind(() => uc.assign(coord, "r1", "u2", 9, { agent: "w", incarnation: "w" }))).toBe("stale_epoch");
+    expect(JSON.stringify(store.units("r1"))).toBe(before);
+    expect(uc.events(0, 1000, "r1").length).toBe(seqBefore);
+    // The next successful write settles it for real.
+    expect(uc.sweep("r1").units.find((u) => u.id === "u1")!.state).toBe("outcome_unknown");
+  });
+
+  test("rejecting a decomposition drops its units and allows a new proposal with new ids", () => {
+    const s = setup();
+    const coord = s.agent("coordinator", "coord");
+    s.uc.createRun(op, { runId: "r1", task });
+    s.uc.claimCoordinator(coord, "r1", 600);
+    const plan = [{ id: "u1", title: "a", ownedPaths: ["src/a"], dependsOn: [], verify: "t" }];
+    s.uc.proposeDecomposition(coord, "r1", 1, plan);
+    expect(kind(() => s.uc.proposeDecomposition(coord, "r1", 1, plan))).toBe("state");
+    s.uc.move(op, "r1", "reject_decomposition", null, "split differently");
+    expect(kind(() => s.uc.proposeDecomposition(coord, "r1", 1, plan))).toBe("invalid");
+    const v = s.uc.proposeDecomposition(coord, "r1", 1, [{ ...plan[0]!, id: "u1b" }]);
+    expect(v.units.map((u) => `${u.id}=${u.state}`)).toEqual(["u1=dropped", "u1b=offered"]);
+  });
+
+  test("spend over the limit is recorded and blocks coordinator assignment", () => {
+    const { uc, coord, agent } = runningRun();
+    const w1 = agent("worker", "w1");
+    expect(kind(() => uc.recordSpend(w1, "r1", null, 5, ""))).toBe("forbidden");
+    const v = uc.recordSpend(coord, "r1", 1, 1000.01, "smoke");
+    expect(v.run.overBudget).toBe(true);
+    expect(uc.events(0, 100, "r1").some((e) => e.kind === "over_budget")).toBe(true);
+    expect(kind(() => uc.assign(coord, "r1", "u1", 1, { agent: "w1", incarnation: w1.credential.incarnation }))).toBe("budget");
+  });
+
+  test("state survives reopening the database file", () => {
+    const path = `/tmp/swarm-${crypto.randomUUID()}.sqlite`;
+    const clock = () => new Date("2026-12-01T08:00:00Z");
+    const a = swarmUseCases(new SwarmStore(new Database(path), clock), clock);
+    a.createRun(op, { runId: "r1", task });
+    const b = swarmUseCases(new SwarmStore(new Database(path), clock), clock);
+    expect(b.inspect("r1").run.state).toBe("decomposing");
+    expect(b.list().map((r) => r.id)).toEqual(["r1"]);
+  });
+});

@@ -1,0 +1,104 @@
+// Swarm runs, work units, agent incarnations and their event log (SQLite). The only module that queries these tables.
+// Rules live in src/domain/swarm.ts; this store loads, saves and appends events inside one transaction.
+import type { Database } from "bun:sqlite";
+import { randomBytes, createHash } from "node:crypto";
+import { SwarmError, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
+
+export type SwarmEvent = { seq: number; runId: string; unitId: string | null; kind: string; actor: string; detail: string; at: string };
+export type SwarmTx = {
+  run(id: string): SwarmRun;
+  units(runId: string): WorkUnit[];
+  unit(runId: string, id: string): WorkUnit;
+  saveRun(run: SwarmRun): void;
+  insertRun(run: SwarmRun): void;
+  saveUnit(unit: WorkUnit): void;
+  insertUnit(unit: WorkUnit): void;
+  event(runId: string, unitId: string | null, kind: string, actor: string, detail: string): void;
+};
+
+const digest = (token: string) => createHash("sha256").update(token).digest("hex");
+
+export class SwarmStore {
+  constructor(private db: Database, private now: () => Date = () => new Date()) {
+    db.run(`CREATE TABLE IF NOT EXISTS swarm_runs (id TEXT PRIMARY KEY, doc TEXT NOT NULL, updated_at TEXT NOT NULL)`);
+    db.run(`CREATE TABLE IF NOT EXISTS swarm_units (run_id TEXT NOT NULL REFERENCES swarm_runs(id), id TEXT NOT NULL, doc TEXT NOT NULL, PRIMARY KEY (run_id, id))`);
+    db.run(`CREATE TABLE IF NOT EXISTS swarm_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, unit_id TEXT, kind TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT NOT NULL, at TEXT NOT NULL)`);
+    // One active incarnation per agent name. A new one fences the old.
+    db.run(`CREATE TABLE IF NOT EXISTS swarm_incarnations (id TEXT PRIMARY KEY, agent TEXT NOT NULL, token_hash TEXT NOT NULL, active INTEGER NOT NULL, created_at TEXT NOT NULL)`);
+    db.run(`CREATE UNIQUE INDEX IF NOT EXISTS swarm_one_active_incarnation ON swarm_incarnations (agent) WHERE active = 1`);
+  }
+
+  // Starts a new incarnation for an agent and fences every older one.
+  startIncarnation(agent: string): { incarnation: string; token: string } {
+    const id = crypto.randomUUID();
+    const token = randomBytes(32).toString("base64url");
+    this.db.transaction(() => {
+      this.db.query("UPDATE swarm_incarnations SET active = 0 WHERE agent = ? AND active = 1").run(agent);
+      this.db.query("INSERT INTO swarm_incarnations (id, agent, token_hash, active, created_at) VALUES (?, ?, ?, 1, ?)").run(id, agent, digest(token), this.now().toISOString());
+    })();
+    return { incarnation: id, token };
+  }
+
+  // True only for the agent's current incarnation with the matching token.
+  activeIncarnation(agent: string, incarnation: string, token: string): boolean {
+    const row = this.db.query<{ n: number }, [string, string, string]>("SELECT 1 AS n FROM swarm_incarnations WHERE id = ? AND agent = ? AND token_hash = ? AND active = 1").get(incarnation, agent, digest(token));
+    return !!row;
+  }
+
+  // Runs `fn` in one write transaction (BEGIN IMMEDIATE), so a read-check-write cannot interleave with another writer.
+  write<T>(fn: (tx: SwarmTx) => T): T {
+    const tx: SwarmTx = {
+      run: (id) => {
+        const row = this.db.query<{ doc: string }, [string]>("SELECT doc FROM swarm_runs WHERE id = ?").get(id);
+        if (!row) throw new SwarmError("invalid", `run ${id} not found`);
+        return JSON.parse(row.doc);
+      },
+      units: (runId) => this.db.query<{ doc: string }, [string]>("SELECT doc FROM swarm_units WHERE run_id = ? ORDER BY rowid").all(runId).map((r) => JSON.parse(r.doc)),
+      unit: (runId, id) => {
+        const row = this.db.query<{ doc: string }, [string, string]>("SELECT doc FROM swarm_units WHERE run_id = ? AND id = ?").get(runId, id);
+        if (!row) throw new SwarmError("invalid", `unit ${id} not found in run ${runId}`);
+        return JSON.parse(row.doc);
+      },
+      saveRun: (run) => {
+        const r = this.db.query("UPDATE swarm_runs SET doc = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(run), this.now().toISOString(), run.id);
+        if (r.changes !== 1) throw new SwarmError("invalid", `run ${run.id} not found`);
+      },
+      insertRun: (run) => {
+        const exists = this.db.query("SELECT 1 FROM swarm_runs WHERE id = ?").get(run.id);
+        if (exists) throw new SwarmError("state", `run ${run.id} already exists`);
+        this.db.query("INSERT INTO swarm_runs (id, doc, updated_at) VALUES (?, ?, ?)").run(run.id, JSON.stringify(run), this.now().toISOString());
+      },
+      saveUnit: (unit) => {
+        const r = this.db.query("UPDATE swarm_units SET doc = ? WHERE run_id = ? AND id = ?").run(JSON.stringify(unit), unit.runId, unit.id);
+        if (r.changes !== 1) throw new SwarmError("invalid", `unit ${unit.id} not found`);
+      },
+      insertUnit: (unit) => {
+        this.db.query("INSERT INTO swarm_units (run_id, id, doc) VALUES (?, ?, ?)").run(unit.runId, unit.id, JSON.stringify(unit));
+      },
+      event: (runId, unitId, kind, actor, detail) => {
+        this.db.query("INSERT INTO swarm_events (run_id, unit_id, kind, actor, detail, at) VALUES (?, ?, ?, ?, ?, ?)").run(runId, unitId, kind, actor, detail, this.now().toISOString());
+      },
+    };
+    return this.db.transaction(() => fn(tx)).immediate();
+  }
+
+  run(id: string): SwarmRun | null {
+    const row = this.db.query<{ doc: string }, [string]>("SELECT doc FROM swarm_runs WHERE id = ?").get(id);
+    return row ? JSON.parse(row.doc) : null;
+  }
+
+  runs(limit = 100): SwarmRun[] {
+    return this.db.query<{ doc: string }, [number]>("SELECT doc FROM swarm_runs ORDER BY id LIMIT ?").all(limit).map((r) => JSON.parse(r.doc));
+  }
+
+  units(runId: string): WorkUnit[] {
+    return this.db.query<{ doc: string }, [string]>("SELECT doc FROM swarm_units WHERE run_id = ? ORDER BY rowid").all(runId).map((r) => JSON.parse(r.doc));
+  }
+
+  eventsAfter(afterSeq: number, limit: number, runId?: string): SwarmEvent[] {
+    const sql = `SELECT seq, run_id AS runId, unit_id AS unitId, kind, actor, detail, at FROM swarm_events WHERE seq > ?${runId ? " AND run_id = ?" : ""} ORDER BY seq LIMIT ?`;
+    return runId
+      ? this.db.query<SwarmEvent, [number, string, number]>(sql).all(afterSeq, runId, limit)
+      : this.db.query<SwarmEvent, [number, number]>(sql).all(afterSeq, limit);
+  }
+}
