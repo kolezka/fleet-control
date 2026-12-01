@@ -8,6 +8,8 @@ import { commandUseCases, EVENT_PAGE, MAX_EVENT_PAGE, MAX_PAGE, PAGE } from "./a
 import { requestUseCases } from "./application/requests.ts";
 import { RequestError } from "./domain/requests.ts";
 import { RoleError, type Caller } from "./domain/roles.ts";
+import type { SwarmUseCases } from "./application/swarm.ts";
+import { registerSwarmTools } from "./swarm-mcp.ts";
 
 const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
 const failure = (e: unknown) => ({
@@ -28,7 +30,7 @@ const pageInput = {
 const attempt = async (f: () => unknown) => { try { return json(await f()); } catch (e) { return failure(e); } };
 
 // What the tools and the web API act on. The stores and the deliverer are built by the entry point.
-export type ControlDeps = Parameters<typeof commandUseCases>[0] & { requests?: Parameters<typeof requestUseCases>[0] };
+export type ControlDeps = Parameters<typeof commandUseCases>[0] & { requests?: Parameters<typeof requestUseCases>[0]; swarm?: SwarmUseCases };
 
 // With auth, `principal` is the authenticated caller and replaces any self-declared actor.
 export function buildMcpServer(deps: ControlDeps, principal?: Caller) {
@@ -104,6 +106,7 @@ export function buildMcpServer(deps: ControlDeps, principal?: Caller) {
   });
 
   if (deps.requests) registerRequestTools(server, requestUseCases(deps.requests, principal));
+  if (deps.swarm) registerSwarmTools(server, deps.swarm, principal);
   return server;
 }
 

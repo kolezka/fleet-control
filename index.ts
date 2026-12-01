@@ -17,6 +17,8 @@ import { Requests } from "./src/data/requests.ts";
 import { observerForConf } from "./src/observe/claude.ts";
 import { serve, ViewerSlots } from "./src/server.ts";
 import { Store } from "./src/data/store.ts";
+import { SwarmStore } from "./src/data/swarm.ts";
+import { swarmUseCases } from "./src/application/swarm.ts";
 import { Leases } from "./src/data/leases.ts";
 import { leaseUseCases } from "./src/application/leases.ts";
 import { findTmux, fleetSocket, tmuxLeaseTerminal } from "./src/fleet/lease-terminal.ts";
@@ -82,6 +84,15 @@ if ("disabled" in observed) console.warn(`model observation off: ${observed.disa
 const observer = "disabled" in observed ? undefined : observed;
 const store = new Store(process.env.FLEET_CONTROL_DB ?? ":memory:");
 const commands = new Commands(store.db);
+// Swarm runs share the service database. The sweep only freezes lost coordinators and marks expired units
+// outcome_unknown; it never reassigns work.
+const swarm = swarmUseCases(new SwarmStore(store.db));
+setInterval(() => {
+  for (const run of swarm.list(1000)) {
+    if (run.state === "approved" || run.state === "stopped") continue;
+    try { swarm.sweep(run.id); } catch (e) { console.error(`swarm sweep ${run.id}: ${e instanceof Error ? e.message : e}`); }
+  }
+}, 15_000).unref();
 const unknown = commands.reconcileAfterRestart();
 if (unknown.length) console.warn(`delivery outcome unknown after restart: ${unknown.join(", ")}`);
 const options = await serveOptionsFromEnv();
@@ -201,7 +212,7 @@ const deps = {
   store,
   observer,
   terminal: { fleetBin, confPath },
-  control: { commands, deliverer, requests: new Requests(store.db) },
+  control: { commands, deliverer, requests: new Requests(store.db), swarm },
   input,
   admin,
   // With fleet administration on, an operator also lists, rotates and revokes tokens from the page.
