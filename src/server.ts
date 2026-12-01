@@ -113,6 +113,7 @@ function swarmError(e: unknown): Response {
   return commandError(e);
 }
 const meshStatus: Record<MeshError["kind"], number> = { invalid: 400, signature: 400, stale: 409, forbidden: 403 };
+const noLedger = () => Response.json({ error: { kind: "unavailable", message: "signed log not configured on this host" } }, { status: 503 });
 const noMesh = () => Response.json({ error: { kind: "unavailable", message: "mesh not configured on this host" } }, { status: 503 });
 const noSwarm = () => Response.json({ error: { kind: "unavailable", message: "swarm runs not configured" } }, { status: 503 });
 const noControl = () => Response.json({ error: { kind: "unavailable", message: "command queue not configured" } }, { status: 503 });
@@ -131,7 +132,7 @@ function sameOrigin(req: Request): boolean {
   return origin !== null && origin === new URL(req.url).origin;
 }
 
-type Routes = "/api/hosts" | "/" | "/login" | "/api/login" | "/logout" | "/api/whoami" | "/api/sessions" | "/api/sessions/:name/screen" | "/api/sessions/:name/terminal" | "/api/terminal" | "/api/commands" | "/api/commands/:id" | "/api/requests" | "/api/requests/:id/resolve" | "/api/swarm/runs" | "/api/swarm/runs/:id" | "/api/swarm/runs/:id/gate" | "/api/mesh/snapshot" | "/api/mesh/status" | "/api/mesh/membership" | "/api/agents" | "/api/agents/:name/stop" | "/api/sessions/:name/lease" | "/api/leases" | "/api/fleet/conf" | "/api/fleet/logs" | "/api/sessions/:name/restart" | "/api/fleet/sessions" | "/api/sessions/:name/start" | "/api/tokens" | "/api/tokens/:name/rotate" | "/api/tokens/:name/revoke" | "/api/token/replace" | "/api/token/revoke" | "/api/settings" | "/api/service" | "/api/service/restart" | "/api/service/update" | "/api/watchdog" | "/api/fleet/move" | "/api/files" | "/api/infra" | "/api/infra/renew" | "/api/infra/services/:name/restart" | "/mcp";
+type Routes = "/api/hosts" | "/" | "/login" | "/api/login" | "/logout" | "/api/whoami" | "/api/sessions" | "/api/sessions/:name/screen" | "/api/sessions/:name/terminal" | "/api/terminal" | "/api/commands" | "/api/commands/:id" | "/api/requests" | "/api/requests/:id/resolve" | "/api/swarm/runs" | "/api/swarm/runs/:id" | "/api/swarm/runs/:id/gate" | "/api/mesh/snapshot" | "/api/mesh/status" | "/api/mesh/membership" | "/api/ledger/heads" | "/api/ledger/entries" | "/api/swarm/runs/:id/signed-gate" | "/api/agents" | "/api/agents/:name/stop" | "/api/sessions/:name/lease" | "/api/leases" | "/api/fleet/conf" | "/api/fleet/logs" | "/api/sessions/:name/restart" | "/api/fleet/sessions" | "/api/sessions/:name/start" | "/api/tokens" | "/api/tokens/:name/rotate" | "/api/tokens/:name/revoke" | "/api/token/replace" | "/api/token/revoke" | "/api/settings" | "/api/service" | "/api/service/restart" | "/api/service/update" | "/api/watchdog" | "/api/fleet/move" | "/api/files" | "/api/infra" | "/api/infra/renew" | "/api/infra/services/:name/restart" | "/mcp";
 
 export type Peer = { name: string; url: string };
 
@@ -400,6 +401,45 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
       },
       "/api/mesh/status": {
         GET: guard(() => (control?.mesh ? Response.json(control.mesh.status(), { headers: { "cache-control": "no-store" } }) : noMesh())),
+      },
+      // Signed logs. Every entry is signed and chained, and whoever copies it checks it again, so a sign-in is enough to read.
+      "/api/ledger/heads": {
+        GET: guard(() => (control?.ledger ? Response.json({ heads: control.ledger.heads() }, { headers: { "cache-control": "no-store" } }) : noLedger())),
+      },
+      "/api/ledger/entries": {
+        GET: guard((req) => {
+          const ledger = control?.ledger;
+          if (!ledger) return noLedger();
+          const q = new URL(req.url).searchParams;
+          const host = q.get("host") ?? "";
+          const after = Number(q.get("after") ?? "0"), limit = Number(q.get("limit") ?? "200");
+          if (!/^[A-Za-z0-9._-]{1,64}$/.test(host) || !Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1) {
+            return Response.json({ error: { kind: "invalid", message: "host, after and limit must be a host name and non-negative integers" } }, { status: 400 });
+          }
+          return Response.json({ entries: ledger.entries(host, after, limit) }, { headers: { "cache-control": "no-store" } });
+        }),
+      },
+      // A gate decision signed by the operator key. The signature is the authority, so any host holding the run
+      // applies it, and the signed decision goes into this host's log. Delivering it needs only an agent token.
+      "/api/swarm/runs/:id/signed-gate": {
+        POST: guard(async (req, _s, who) => {
+          const swarm = control?.swarm, ledger = control?.ledger;
+          if (!swarm) return noSwarm();
+          if (!ledger) return noLedger();
+          if (!originAllowed(req)) return forbidden();
+          try {
+            requirePermission(who ?? undefined, "write");
+            const { decision, signed } = ledger.checkGate(await req.json());
+            if (decision.runId !== req.params.id) return Response.json({ error: { kind: "invalid", message: "decision is for another run" } }, { status: 400 });
+            const run = swarm.answerGate({ kind: "operator", name: `operator key via ${who?.name ?? "loopback"}` }, decision.runId, decision.move, { state: decision.expectedState, revision: decision.expectedRevision }, decision.note);
+            ledger.logGate(signed, `${decision.move} applied at revision ${decision.expectedRevision}`);
+            return Response.json(run);
+          } catch (e) {
+            if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
+            if (e instanceof MeshError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: meshStatus[e.kind] });
+            return swarmError(e);
+          }
+        }),
       },
       // A new membership: an operator token to deliver it, and the operator key's signature for it to count.
       "/api/mesh/membership": {

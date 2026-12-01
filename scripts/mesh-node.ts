@@ -12,6 +12,10 @@ import { MeshStore } from "../src/data/mesh.ts";
 import { loadOrCreateHostKey, readPrivateFile } from "../src/data/host-key.ts";
 import { snapshotFetcher } from "../src/data/mesh-fetch.ts";
 import { meshUseCases } from "../src/application/mesh.ts";
+import { LedgerStore } from "../src/data/ledger.ts";
+import { ledgerUseCases } from "../src/application/ledger.ts";
+import { SwarmStore } from "../src/data/swarm.ts";
+import { swarmUseCases } from "../src/application/swarm.ts";
 import { meshSettingsFromEnv } from "../src/mesh-config.ts";
 import { serve } from "../src/server.ts";
 
@@ -32,8 +36,16 @@ const mesh = meshUseCases({
   fetchSnapshot: snapshotFetcher(peerToken),
   seeds: settings.seeds,
 });
+const ledger = ledgerUseCases({
+  store: new LedgerStore(store.db),
+  membership: () => mesh.membership(),
+  operatorKey: settings.operatorKey,
+  self: { name: settings.name, signer },
+  fetchEntries: snapshotFetcher(peerToken),
+});
+const swarm = swarmUseCases(new SwarmStore(store.db));
 const fleet = { screen: async () => "", status: async () => ({ sessions: [] }) } as never;
-const server = serve({ fleet, store, control: { commands, deliverer: new Deliverer(commands, async () => ({ exitCode: 1, stdout: "", stderr: "no fleet on a mesh node" })), mesh } }, Number(portArg), {
+const server = serve({ fleet, store, control: { commands, deliverer: new Deliverer(commands, async () => ({ exitCode: 1, stdout: "", stderr: "no fleet on a mesh node" })), mesh, ledger, swarm } }, Number(portArg), {
   hostname, auth: new Auth(parseTokens(readFileSync(tokensFile, "utf8"))), hostName: settings.name,
 });
 console.log(`mesh node ${settings.name} on ${server.url} key ${signer.publicKey}`);
@@ -43,6 +55,14 @@ const round = async () => {
     if (!p.ok) console.warn(`pull ${p.host}: ${p.error}`);
     for (const r of p.refused) if (r.kind !== "stale") console.warn(`pull ${p.host}: refused ${r.what}: ${r.message}`);
     if (p.accepted.length) console.log(`pull ${p.host}: ${p.accepted.join(", ")}`);
+  }
+  if (mesh.status().hosts.some((h) => h.name === settings.name)) {
+    try { const n = ledger.mirrorSwarm((after, limit) => swarm.events(after, limit)); if (n) console.log(`log: mirrored ${n} swarm events`); } catch (e) { console.warn(`log mirror: ${e instanceof Error ? e.message : String(e)}`); }
+  }
+  for (const p of await ledger.pullOnce()) {
+    if (!p.ok) console.warn(`log pull ${p.peer}: ${p.error}`);
+    for (const r of p.refused) console.warn(`log pull ${p.peer}: refused ${r.what}: ${r.message}`);
+    if (p.appended) console.log(`log pull ${p.peer}: ${p.appended} entries`);
   }
 };
 void round();

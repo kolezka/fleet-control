@@ -206,6 +206,47 @@ const targets: Target[] = [
       ["token not sent", "headers: token ? { authorization: `Bearer ${token}` } : {}", "headers: {}"],
     ],
   },
+  {
+    file: "src/domain/ledger.ts",
+    test: "src/application/ledger.test.ts",
+    mutations: [
+      ["foreign signer accepted", "if (signer !== signerKey) throw", "if (false) throw"],
+      ["fork accepted", "throw new MeshError(\"signature\", `fork:", "return \"append\"; throw new MeshError(\"signature\", `fork:"],
+      ["gap accepted", "if (entry.seq !== expectSeq) throw", "if (false) throw"],
+      ["broken link accepted", "if (entry.prev !== expectPrev) throw", "if (false) throw"],
+      ["gate from any key", "if (signed.signer !== operatorKey) throw new MeshError(\"forbidden\", \"gate decision", "if (false) throw new MeshError(\"forbidden\", \"gate decision"],
+      ["gate extra fields", "if (extra.length) throw new MeshError(\"invalid\", `gate decision", "if (false) throw new MeshError(\"invalid\", `gate decision"],
+    ],
+  },
+  {
+    file: "src/application/ledger.ts",
+    test: "src/application/ledger.test.ts",
+    mutations: [
+      ["non-member writes", "if (memberKey(self.name) !== self.signer.publicKey) throw", "if (false) throw"],
+      ["own chain from peers", "throw new MeshError(\"forbidden\", `peer offered", "return \"have\"; throw new MeshError(\"forbidden\", `peer offered"],
+      ["batch continues after refusal", "        break;\n", "\n"],
+      ["mirror cursor not saved", "store.setCursor(\"swarm\", e.seq);", ""],
+      ["no paging", "if (r.refused.length || body.entries.length < PAGE) break;", "break;"],
+    ],
+  },
+  {
+    file: "src/data/ledger.ts",
+    test: "src/application/ledger.test.ts",
+    mutations: [
+      ["hash ignores body", "createHash(\"sha256\").update(canonicalJson(body))", "createHash(\"sha256\").update(body.host)"],
+      ["head is oldest", "ORDER BY seq DESC LIMIT 1", "ORDER BY seq LIMIT 1"],
+    ],
+  },
+  {
+    file: "src/server.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["signed gate with viewer token", "requirePermission(who ?? undefined, \"write\");\n            const { decision, signed }", "const { decision, signed }"],
+      ["signed gate for another run", "if (decision.runId !== req.params.id) return", "if (false) return"],
+      ["signed gate not logged", "ledger.logGate(signed,", "void (signed),("],
+      ["entries accept negative cursor", "after < 0 ||", ""],
+    ],
+  },
 ];
 
 let failures = 0;

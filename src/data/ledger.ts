@@ -1,0 +1,59 @@
+// Stores hash-chained log entries per host: this host's own chain and verified copies of peers' chains.
+// The chain check runs inside the write transaction, so two pulls racing cannot both append at one seq.
+import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { canonicalJson, type Signed } from "../domain/mesh.ts";
+import type { Head, LogEntry } from "../domain/ledger.ts";
+
+export const entryHash = (body: LogEntry) => createHash("sha256").update(canonicalJson(body)).digest("hex");
+
+export class LedgerStore {
+  constructor(private db: Database) {
+    db.run(`CREATE TABLE IF NOT EXISTS ledger_entries (host TEXT NOT NULL, seq INTEGER NOT NULL, hash TEXT NOT NULL, doc TEXT NOT NULL, PRIMARY KEY (host, seq))`);
+    db.run(`CREATE TABLE IF NOT EXISTS ledger_cursors (name TEXT PRIMARY KEY, value INTEGER NOT NULL)`);
+  }
+
+  head(host: string): Head | null {
+    const r = this.db.query<{ seq: number; hash: string }, [string]>("SELECT seq, hash FROM ledger_entries WHERE host = ? ORDER BY seq DESC LIMIT 1").get(host);
+    return r ? { host, seq: r.seq, hash: r.hash } : null;
+  }
+
+  heads(): Head[] {
+    return this.db.query<{ host: string }, []>("SELECT DISTINCT host FROM ledger_entries ORDER BY host").all().map((h) => this.head(h.host)!);
+  }
+
+  held(host: string, seq: number): { hash: string } | null {
+    return this.db.query<{ hash: string }, [string, number]>("SELECT hash FROM ledger_entries WHERE host = ? AND seq = ?").get(host, seq);
+  }
+
+  // Runs `decide(head, held)` and, when it says "append", stores the entry, all in one transaction.
+  put(doc: Signed<LogEntry>, hash: string, decide: (head: Head | null, held: { hash: string } | null) => "append" | "have"): "append" | "have" {
+    return this.db.transaction(() => {
+      const verdict = decide(this.head(doc.body.host), this.held(doc.body.host, doc.body.seq));
+      if (verdict === "append") this.db.query("INSERT INTO ledger_entries (host, seq, hash, doc) VALUES (?, ?, ?, ?)").run(doc.body.host, doc.body.seq, hash, JSON.stringify(doc));
+      return verdict;
+    }).immediate();
+  }
+
+  // Builds the next own entry from the current head and stores it, in one transaction.
+  appendOwn(host: string, make: (head: Head | null) => { doc: Signed<LogEntry>; hash: string }): Signed<LogEntry> {
+    return this.db.transaction(() => {
+      const { doc, hash } = make(this.head(host));
+      this.db.query("INSERT INTO ledger_entries (host, seq, hash, doc) VALUES (?, ?, ?, ?)").run(host, doc.body.seq, hash, JSON.stringify(doc));
+      return doc;
+    }).immediate();
+  }
+
+  entriesAfter(host: string, afterSeq: number, limit: number): Signed<LogEntry>[] {
+    return this.db.query<{ doc: string }, [string, number, number]>("SELECT doc FROM ledger_entries WHERE host = ? AND seq > ? ORDER BY seq LIMIT ?")
+      .all(host, afterSeq, limit).map((r) => JSON.parse(r.doc));
+  }
+
+  cursor(name: string): number {
+    return this.db.query<{ value: number }, [string]>("SELECT value FROM ledger_cursors WHERE name = ?").get(name)?.value ?? 0;
+  }
+
+  setCursor(name: string, value: number): void {
+    this.db.query("INSERT INTO ledger_cursors (name, value) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value").run(name, value);
+  }
+}

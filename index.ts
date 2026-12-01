@@ -23,6 +23,8 @@ import { MeshStore } from "./src/data/mesh.ts";
 import { loadOrCreateHostKey, readPrivateFile } from "./src/data/host-key.ts";
 import { snapshotFetcher } from "./src/data/mesh-fetch.ts";
 import { meshUseCases } from "./src/application/mesh.ts";
+import { LedgerStore } from "./src/data/ledger.ts";
+import { ledgerUseCases } from "./src/application/ledger.ts";
 import { meshSettingsFromEnv } from "./src/mesh-config.ts";
 import { Leases } from "./src/data/leases.ts";
 import { leaseUseCases } from "./src/application/leases.ts";
@@ -217,6 +219,13 @@ const meshSetup = () => {
     fetchSnapshot: snapshotFetcher(peerToken),
     seeds: settings.seeds,
   });
+  const ledger = ledgerUseCases({
+    store: new LedgerStore(store.db),
+    membership: () => mesh.membership(),
+    operatorKey: settings.operatorKey,
+    self: { name: settings.name, signer },
+    fetchEntries: snapshotFetcher(peerToken),
+  });
   console.log(`mesh on as ${settings.name}, host key ${signer.publicKey}`);
   let running = false;
   const round = async () => {
@@ -231,12 +240,22 @@ const meshSetup = () => {
       if (!p.ok) console.warn(`mesh pull ${p.host}: ${p.error}`);
       for (const r of p.refused) if (r.kind !== "stale") console.warn(`mesh pull ${p.host}: refused ${r.what}: ${r.message}`);
     }
+    // Swarm events go into this host's signed log once it is a member; then every member's log is copied.
+    if (ledger.head(settings.name) !== null || mesh.status().hosts.some((h) => h.name === settings.name)) {
+      try { ledger.mirrorSwarm((after, limit) => swarm.events(after, limit)); } catch (e) { console.warn(`log mirror: ${e instanceof Error ? e.message : String(e)}`); }
+    }
+    for (const p of await ledger.pullOnce()) {
+      if (!p.ok) console.warn(`log pull ${p.peer}: ${p.error}`);
+      for (const r of p.refused) console.warn(`log pull ${p.peer}: refused ${r.what}: ${r.message}`);
+    }
   };
   void round();
   setInterval(() => void round(), settings.gossipSeconds * 1000).unref();
-  return mesh;
+  return { mesh, ledger };
 };
-const mesh = meshSetup();
+const meshParts = meshSetup();
+const mesh = meshParts?.mesh;
+const ledger = meshParts?.ledger;
 // Move fleet: needs the updater (it restarts the service) and the settings file (it keeps the new fleet.conf).
 const move = admin && updates
   ? {
@@ -256,7 +275,7 @@ const deps = {
   store,
   observer,
   terminal: { fleetBin, confPath },
-  control: { commands, deliverer, requests: new Requests(store.db), swarm, mesh },
+  control: { commands, deliverer, requests: new Requests(store.db), swarm, mesh, ledger },
   input,
   admin,
   // With fleet administration on, an operator also lists, rotates and revokes tokens from the page.
