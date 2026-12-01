@@ -6,11 +6,55 @@ type Target = { file: string; test: string; mutations: Array<[string, string, st
 
 const targets: Target[] = [
   {
+    file: "src/application/ledger.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["rehome off a live host", "if (deps.hostLive?.(decision.from)) throw", "if (false) throw"],
+      ["rehome over a later move", "if (m.issuedAt > mark.issuedAt || (m.issuedAt === mark.issuedAt && m.sig >= mark.sig)) throw", "if (false) throw"],
+      ["rehome from the wrong host", "if (latest && latest.d.to !== decision.from) throw", "if (false) throw"],
+      ["incomplete snapshot accepted", "const complete = ids.length === units.size && ids.every((id) => units.get(id)?.h === data.manifest![id]);", "const complete = true;"],
+      ["live coordinator lease ignored", "if (found.run.coordinator && leaseLive(found.run.coordinator, now())) throw", "if (false) throw"],
+      ["moved-away applied on own entry", "if (entry.host !== d.to || entry.host === self.name) return;", "if (entry.host === self.name) return;"],
+      ["units logged after run", "    for (const u of snap.units) logSnapshot(", "    for (const u of snap.units.slice(1)) logSnapshot("],
+    ],
+  },
+  {
+    file: "src/domain/swarm.ts",
+    test: "src/domain/swarm.test.ts",
+    mutations: [
+      ["snapshot unchecked", "  checkRunSnapshot(run, units);\n", "\n"],
+      ["overBudget unchecked", 'run.overBudget !== run.spentUsd > run.task.limits.maxSpendUsd) throw', 'false) throw'],
+      ["late result by anyone", "  requireCoordinator(run, actor, coordEpoch, now);\n  if (unit.state !== \"outcome_unknown\")", "  if (unit.state !== \"outcome_unknown\")"],
+      ["late result on any unit", 'if (unit.state !== "outcome_unknown") throw', 'if (false) throw'],
+    ],
+  },
+  {
+    file: "src/application/swarm.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["older move applied", "if (!laterMove(move, run.move)) return false;", ""],
+    ],
+  },
+  {
+    file: "src/data/swarm.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["adopt over a live run", "if (!old.movedTo) throw", "if (false) throw"],
+    ],
+  },
+  {
+    file: "src/server.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["divergence not noted", "if (diverged.length) swarm.noteDiverged(", "if (false) swarm.noteDiverged("],
+    ],
+  },
+  {
     file: "src/domain/swarm.ts",
     test: "src/domain/swarm.test.ts",
     mutations: [
       ["adopted run not frozen", 'const next: SwarmRun = { ...run, state: "frozen",', 'const next: SwarmRun = { ...run, state: run.state,'],
-      ["adopted run keeps coordinator", 'frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, coordinator: null, movedFrom: from };', 'frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, movedFrom: from };'],
+      ["adopted run keeps coordinator", 'frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, coordinator: null, movedFrom: from, move };', 'frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, movedFrom: from, move };'],
       ["adopted leases rerun", 'ended.includes(u) ? { ...u, state: "outcome_unknown" as const, lease: null }', 'ended.includes(u) ? { ...u, state: "offered" as const, lease: null }'],
       ["adopt closed run", "  requireOpen(run);\n  if (run.movedTo) throw", "  if (run.movedTo) throw"],
       ["adopt moved run", "if (run.movedTo) throw new SwarmError(\"state\", `run ${run.id} had already moved", "if (false) throw new SwarmError(\"state\", `run ${run.id} had already moved"],
@@ -33,8 +77,8 @@ const targets: Target[] = [
     mutations: [
       ["rehome without held entry", "if (!held) throw new MeshError(\"stale\", `this host does not hold", "if (false) throw new MeshError(\"stale\", `this host does not hold"],
       ["rehome hash unchecked", "if (held.hash !== decision.fromHash) throw", "if (false) throw"],
-      ["unit snapshots not logged", '            for (const u of snap.units) logSnapshot(', '            for (const u of []) logSnapshot('],
-      ["move away ignored", "if (d.from === self.name && entry.host === d.to) deps.onMovedAway", "if (false) deps.onMovedAway"],
+      ["unit snapshots not logged", '    for (const u of snap.units) logSnapshot(', '    for (const u of []) logSnapshot('],
+      ["move away ignored", "    deps.onMovedAway?.(d.runId, d.to,", "    if (false) deps.onMovedAway?.(d.runId, d.to,"],
     ],
   },
   {
@@ -131,7 +175,7 @@ const targets: Target[] = [
     mutations: [
       ["old incarnation stays active", "this.db.query(\"UPDATE swarm_incarnations SET active = 0 WHERE agent = ? AND active = 1\").run(agent);", "this.db.query(\"DROP INDEX IF EXISTS swarm_one_active_incarnation\").run();"],
       ["token not checked", "WHERE id = ? AND agent = ? AND token_hash = ? AND active = 1\").get(incarnation, agent, digest(token))", "WHERE id = ? AND agent = ? AND ? <> '' AND active = 1\").get(incarnation, agent, digest(token))"],
-      ["no transaction", "return this.db.transaction(() => fn(tx)).immediate();", "return fn(tx);"],
+      ["no transaction", "const run = this.db.transaction(() => fn(tx));", "const run = Object.assign(() => fn(tx), { immediate: () => fn(tx) });"],
       ["open runs include closed", "WHERE json_extract(doc, '$.state') NOT IN ('approved', 'stopped')", "WHERE 1 = 1"],
       ["no incarnation event", "VALUES (?, NULL, 'incarnation_started',", "VALUES (?, NULL, 'unlogged',"],
       ["revision does not move", "const revision = ((JSON.parse(held.doc) as SwarmRun).revision ?? 0) + 1;", "const revision = (JSON.parse(held.doc) as SwarmRun).revision ?? 0;"],

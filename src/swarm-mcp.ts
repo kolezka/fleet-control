@@ -139,6 +139,11 @@ export function registerSwarmTools(server: McpServer, swarm: SwarmUseCases, prin
     inputSchema: { runId: id, unitId: id, ...optionalCredential, epoch: epoch.optional(), mergeCommit: sha },
   }, async (a) => attempt(() => swarm.integrate(coordOrOperator(a), a.runId, a.unitId, a.epoch ?? null, a.mergeCommit)));
 
+  server.registerTool("swarm_unit_late_result", {
+    description: "Coordinator or operator: record a branch and commit for an outcome_unknown unit whose work finished after its lease ended (expired, host lost, run moved). The unit goes to submitted and is verified like any submission, instead of being rerun.",
+    inputSchema: { runId: id, unitId: id, ...optionalCredential, epoch: epoch.optional(), branch: z.string().min(1).max(200), commit: z.string().regex(/^[0-9a-f]{40}$/), evidence: z.string().max(4000).default("") },
+  }, async (a) => attempt(() => swarm.lateResult(coordOrOperator(a), a.runId, a.unitId, a.epoch ?? null, a.branch, a.commit, a.evidence)));
+
   server.registerTool("swarm_unit_drop", {
     description: "Coordinator or operator: drop a unit that is not leased. Use for outcome_unknown units you decide not to redo.",
     inputSchema: { runId: id, unitId: id, ...optionalCredential, epoch: epoch.optional(), reason: z.string().min(1).max(4000) },

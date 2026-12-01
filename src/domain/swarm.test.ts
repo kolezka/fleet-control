@@ -27,6 +27,9 @@ import {
   validateUnitPlan,
   verifyUnit,
   adoptRun,
+  checkRunSnapshot,
+  laterMove,
+  recordLateResult,
 } from "./swarm";
 
 const T0 = new Date("2026-12-01T08:00:00Z");
@@ -464,22 +467,60 @@ describe("decomposition plan", () => {
   });
 });
 
+const MARK = { issuedAt: T0.toISOString(), sig: "s" };
 describe("taking over a run on another host", () => {
   const unit = (id: string, state: WorkUnit["state"], runId = "r1"): WorkUnit => ({ id, runId, title: id, ownedPaths: [id], dependsOn: [], verify: "true", state, epoch: state === "offered" ? 0 : 1, lease: state === "leased" || state === "running" ? { holder: "w1", incarnation: "i1", epoch: 1, expiresAt: T0.toISOString() } : null, fixRounds: 0, branch: null, commit: null, verifiedCommit: null, mergeCommit: null } as WorkUnit);
   test("the run arrives frozen without a coordinator, and leased or running units end unknown", () => {
     const run = { ...newRun("r1", task, T0, "coord"), state: "running" as const, coordinatorEpoch: 3, coordinator: { holder: "coord", incarnation: "i1", epoch: 3, expiresAt: T0.toISOString() } };
-    const { run: r, units, ended } = adoptRun(run, [unit("a", "offered"), unit("b", "leased"), unit("c", "running"), unit("d", "submitted")], "ws4");
+    const { run: r, units, ended } = adoptRun(run, [unit("a", "offered"), unit("b", "leased"), unit("c", "running"), unit("d", "submitted")], "ws4", MARK);
     expect(r).toMatchObject({ state: "frozen", frozenFrom: "running", coordinator: null, coordinatorEpoch: 3, movedFrom: "ws4" });
     expect(units.map((u) => [u.id, u.state, u.lease, u.epoch])).toEqual([["a", "offered", null, 0], ["b", "outcome_unknown", null, 1], ["c", "outcome_unknown", null, 1], ["d", "submitted", null, 1]]);
     expect(ended.map((u) => u.id)).toEqual(["b", "c"]);
     // A run already frozen keeps the state it froze from.
-    expect(adoptRun({ ...run, state: "frozen", frozenFrom: "integrating" }, [], "ws4").run.frozenFrom).toBe("integrating");
+    expect(adoptRun({ ...run, state: "frozen", frozenFrom: "integrating" }, [], "ws4", MARK).run.frozenFrom).toBe("integrating");
   });
   test("closed, already moved, or mixed snapshots are refused", () => {
     const run = { ...newRun("r1", task, T0, "coord"), state: "running" as const };
-    expect(kind(() => adoptRun({ ...run, state: "stopped" }, [], "ws4"))).toBe("state");
-    expect(kind(() => adoptRun({ ...run, movedTo: "ws9" }, [], "ws4"))).toBe("state");
-    expect(kind(() => adoptRun(run, [unit("a", "offered", "r2")], "ws4"))).toBe("invalid");
+    expect(kind(() => adoptRun({ ...run, state: "stopped" }, [], "ws4", MARK))).toBe("state");
+    expect(kind(() => adoptRun({ ...run, movedTo: "ws9" }, [], "ws4", MARK))).toBe("state");
+    expect(kind(() => adoptRun(run, [unit("a", "offered", "r2")], "ws4", MARK))).toBe("invalid");
+  });
+  test("a snapshot from another host is checked before it is taken over", () => {
+    const run = { ...newRun("r1", task, T0, "coord"), state: "running" as const };
+    const ok = [unit("a", "offered"), unit("b", "running")];
+    expect(() => checkRunSnapshot(run, ok)).not.toThrow();
+    const bad: [string, SwarmRun, WorkUnit[]][] = [
+      ["spent under the flag", { ...run, spentUsd: 0, overBudget: true }, ok],
+      ["negative spend", { ...run, spentUsd: -1 }, ok],
+      ["unknown state", { ...run, state: "nope" as never }, ok],
+      ["frozen from frozen", { ...run, frozenFrom: "frozen" }, ok],
+      ["coordinator epoch mismatch", { ...run, coordinatorEpoch: 2, coordinator: { holder: "coord", incarnation: "i", epoch: 1, expiresAt: T0.toISOString() } }, ok],
+      ["missing coordinator name", { ...run, coordinatorAgent: undefined as never }, ok],
+      ["limits over the ceiling", { ...run, task: { ...run.task, limits: { ...run.task.limits, maxSpendUsd: 1e9 } } }, ok],
+      ["duplicate unit", run, [unit("a", "offered"), unit("a", "offered")]],
+      ["running without lease", run, [{ ...unit("b", "running"), lease: null }]],
+      ["lease on offered", run, [{ ...unit("a", "offered"), lease: { holder: "w1", incarnation: "i", epoch: 1, expiresAt: T0.toISOString() } }]],
+      ["lease epoch differs", run, [{ ...unit("b", "running"), epoch: 4 }]],
+      ["unknown dependency", run, [{ ...unit("a", "offered"), dependsOn: ["zz"] }]],
+      ["path escape", run, [{ ...unit("a", "offered"), ownedPaths: ["../x"] }]],
+      ["bad commit", run, [{ ...unit("a", "submitted"), commit: "x" }]],
+    ];
+    for (const [why, r, us] of bad) expect([why, kind(() => checkRunSnapshot(r, us))]).toEqual([why, why === "limits over the ceiling" ? "budget" : "invalid"]);
+    expect(kind(() => adoptRun({ ...run, spentUsd: -1 }, ok, "ws4", MARK))).toBe("invalid");
+  });
+  test("a late result moves an outcome_unknown unit to submitted; nothing else takes one", () => {
+    const run = { ...newRun("r1", task, T0, "coord"), state: "running" as const };
+    const opActor = { role: "operator" as const, name: "op", incarnation: "-" };
+    const u = { ...unit("a", "outcome_unknown"), epoch: 2 };
+    expect(recordLateResult(run, u, opActor, null, "w1/a", "c".repeat(40), T0)).toMatchObject({ state: "submitted", branch: "w1/a", commit: "c".repeat(40), epoch: 2, lease: null });
+    expect(kind(() => recordLateResult(run, unit("b", "running"), opActor, null, "w1/a", "c".repeat(40), T0))).toBe("state");
+    expect(kind(() => recordLateResult(run, u, { role: "worker", name: "w1", incarnation: "i1" }, null, "w1/a", "c".repeat(40), T0))).toBe("forbidden");
+    expect(kind(() => recordLateResult(run, u, opActor, null, "-x", "c".repeat(40), T0))).toBe("invalid");
+  });
+  test("a later move wins over an earlier one", () => {
+    expect(laterMove({ issuedAt: "2026-12-01T10:00:01.000Z", sig: "a" }, { issuedAt: "2026-12-01T10:00:00.000Z", sig: "z" })).toBe(true);
+    expect(laterMove({ issuedAt: "2026-12-01T10:00:00.000Z", sig: "a" }, { issuedAt: "2026-12-01T10:00:00.000Z", sig: "a" })).toBe(false);
+    expect(laterMove({ issuedAt: "2026-12-01T10:00:00.000Z", sig: "a" }, undefined)).toBe(true);
   });
   test("task and plan sizes are bounded so a run fits a signed log entry", () => {
     expect(kind(() => newRun("r1", { ...task, acceptance: Array(21).fill("x") }, T0, "coord"))).toBe("invalid");

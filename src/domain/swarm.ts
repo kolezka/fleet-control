@@ -77,9 +77,15 @@ export type SwarmRun = {
   // Set on the host that gave the run up: it was moved to this host by an operator decision, and this copy
   // takes no more writes. Absent while the run lives here.
   movedTo?: string;
-  // Set on the host that took the run over: the host it was moved from.
+  // Set on the host that took the run over: the host it was moved from, and which signed decision did it.
   movedFrom?: string;
+  move?: MoveMark;
 };
+
+// Identifies one operator-signed move. When two moves of one run were both applied (a partition), the later
+// one wins on every host: issuedAt first, then the signature as a tie-break.
+export type MoveMark = { issuedAt: string; sig: string };
+export const laterMove = (a: MoveMark, b: MoveMark | undefined): boolean => !b || a.issuedAt > b.issuedAt || (a.issuedAt === b.issuedAt && a.sig > b.sig);
 
 export type SwarmErrorKind = "invalid" | "not_found" | "stale_epoch" | "lease_expired" | "forbidden" | "budget" | "state";
 export class SwarmError extends Error {
@@ -199,9 +205,13 @@ export function submitUnit(run: SwarmRun, unit: WorkUnit, actor: Actor, epoch: n
   requireSameRun(run, unit);
   fence(unit, actor, epoch, now);
   if (unit.state !== "running") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}, not running`);
+  return submitted(unit, branch, commit);
+}
+
+// The lease ends with the submission; the holder makes no further writes about this unit.
+function submitted(unit: WorkUnit, branch: string, commit: string): WorkUnit {
   if (!BRANCH.test(branch) || branch.includes("..") || branch.startsWith("/") || branch.startsWith("-")) throw new SwarmError("invalid", "branch name is not valid");
   if (!COMMIT.test(commit)) throw new SwarmError("invalid", "commit must be a full 40-character hex id");
-  // The lease ends with the submission; the holder makes no further writes about this unit.
   return { ...unit, state: "submitted", branch, commit, verifiedCommit: null, lease: null };
 }
 
@@ -457,15 +467,79 @@ function validateTask(task: Task): void {
 // Takes over a run from a snapshot logged by the host it lived on. The run arrives frozen with no coordinator,
 // so it resumes only when the operator transfers the coordinator lease here. Unit leases held on the lost host
 // end as outcome_unknown: their workers' work is not rerun, it waits for the coordinator or operator to look.
-export function adoptRun(run: SwarmRun, units: WorkUnit[], from: string): { run: SwarmRun; units: WorkUnit[]; ended: WorkUnit[] } {
+export function adoptRun(run: SwarmRun, units: WorkUnit[], from: string, move: MoveMark): { run: SwarmRun; units: WorkUnit[]; ended: WorkUnit[] } {
+  checkRunSnapshot(run, units);
   requireOpen(run);
   if (run.movedTo) throw new SwarmError("state", `run ${run.id} had already moved to ${run.movedTo} in that snapshot`);
   const foreign = units.filter((u) => u.runId !== run.id);
   if (foreign.length) throw new SwarmError("invalid", `units from another run: ${foreign.map((u) => u.id).join(", ")}`);
   const ended = units.filter((u) => u.state === "leased" || u.state === "running");
-  const next: SwarmRun = { ...run, state: "frozen", frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, coordinator: null, movedFrom: from };
+  const next: SwarmRun = { ...run, state: "frozen", frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, coordinator: null, movedFrom: from, move };
   delete next.movedTo;
   return { run: next, units: units.map((u) => (ended.includes(u) ? { ...u, state: "outcome_unknown" as const, lease: null } : u)), ended };
+}
+
+// A late result: work that was in flight when its lease ended (expiry, a lost host, a moved run) may still have
+// finished. The coordinator or the operator records the pushed branch and commit, and the unit goes to submitted,
+// so it is verified like any submission instead of being rerun. The old lease's epoch stays fenced.
+export function recordLateResult(run: SwarmRun, unit: WorkUnit, actor: Actor, coordEpoch: number | null, branch: string, commit: string, now: Date): WorkUnit {
+  requireOpen(run);
+  requireSameRun(run, unit);
+  requireCoordinator(run, actor, coordEpoch, now);
+  if (unit.state !== "outcome_unknown") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}; only an outcome_unknown unit takes a late result`);
+  return submitted(unit, branch, commit);
+}
+
+// Checks a run and its units read from another host's log before they are taken over. The log entry is signed by
+// that host, which proves who wrote it, not that it is sane; a buggy or hostile host must not plant a state the
+// rules here could never reach.
+const RUN_STATES: RunState[] = ["decomposing", "awaiting_decomposition_gate", "running", "frozen", "integrating", "reviewing", "awaiting_approval", "approved", "stopped"];
+const UNIT_STATES: UnitState[] = ["offered", "leased", "running", "submitted", "verified", "integrated", "outcome_unknown", "dropped"];
+const name = (v: unknown) => typeof v === "string" && ID.test(v);
+const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+const isoOk = (s: unknown) => typeof s === "string" && !Number.isNaN(Date.parse(s));
+const hexOrNull = (s: unknown) => s === null || (typeof s === "string" && COMMIT.test(s));
+function checkLease(l: unknown, what: string): void {
+  if (l === null) return;
+  const x = l as Lease;
+  if (!x || typeof x !== "object" || !name(x.holder) || typeof x.incarnation !== "string" || x.incarnation.length > 200 || !count(x.epoch) || x.epoch < 1 || !isoOk(x.expiresAt)) throw new SwarmError("invalid", `snapshot: ${what} lease is malformed`);
+}
+export function checkRunSnapshot(run: SwarmRun, units: WorkUnit[]): void {
+  const bad = (m: string) => new SwarmError("invalid", `snapshot: ${m}`);
+  if (!run || typeof run !== "object" || !name(run.id) || run.id === NO_RUN) throw bad("run id is not valid");
+  if (!run.task || typeof run.task !== "object") throw bad("task is missing");
+  validateTask(run.task);
+  validateLimits(run.task.limits);
+  if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(run.task.repository) || !COMMIT.test(run.task.baseCommit)) throw bad("task repository or base commit is not valid");
+  if (!RUN_STATES.includes(run.state)) throw bad(`run state ${String(run.state)} is unknown`);
+  if (run.frozenFrom !== null && (!RUN_STATES.includes(run.frozenFrom) || run.frozenFrom === "frozen")) throw bad("frozenFrom is not valid");
+  if (!name(run.coordinatorAgent) || (run.reviewer !== null && !name(run.reviewer))) throw bad("coordinator or reviewer name is not valid");
+  checkLease(run.coordinator, "coordinator");
+  if (!count(run.coordinatorEpoch) || (run.coordinator && run.coordinator.epoch !== run.coordinatorEpoch)) throw bad("coordinator epoch is not valid");
+  if (typeof run.spentUsd !== "number" || !Number.isFinite(run.spentUsd) || run.spentUsd < 0) throw bad("spent is not valid");
+  if (typeof run.overBudget !== "boolean" || run.overBudget !== run.spentUsd > run.task.limits.maxSpendUsd) throw bad("overBudget does not match spent");
+  if (!Array.isArray(run.agents) || run.agents.length > 1000 || run.agents.some((a) => !name(a)) || new Set(run.agents).size !== run.agents.length) throw bad("agents list is not valid");
+  if (!count(run.revision) || run.revision < 1 || (run.fixPlans !== undefined && !count(run.fixPlans)) || !isoOk(run.startedAt)) throw bad("revision, fix plans or start time is not valid");
+  if (!Array.isArray(units) || units.length > UNIT_LIMITS.units * 4) throw bad("too many units");
+  const ids = new Set<string>();
+  for (const u of units) {
+    if (!u || typeof u !== "object" || !name(u.id) || ids.has(u.id)) throw bad("unit ids must be valid and unique");
+    ids.add(u.id);
+    if (u.runId !== run.id) throw bad(`unit ${u.id} belongs to another run`);
+    if (!UNIT_STATES.includes(u.state)) throw bad(`unit ${u.id} state is unknown`);
+    checkLease(u.lease, `unit ${u.id}`);
+    const holds = u.state === "leased" || u.state === "running";
+    if (holds !== (u.lease !== null)) throw bad(`unit ${u.id} is ${u.state} ${u.lease ? "with" : "without"} a lease`);
+    if (!count(u.epoch) || (u.lease && u.lease.epoch !== u.epoch) || !count(u.fixRounds)) throw bad(`unit ${u.id} epoch or fix rounds are not valid`);
+    if (!hexOrNull(u.commit) || !hexOrNull(u.verifiedCommit) || !hexOrNull(u.mergeCommit) || (u.branch !== null && (typeof u.branch !== "string" || !BRANCH.test(u.branch)))) throw bad(`unit ${u.id} branch or commits are not valid`);
+  }
+  // Sizes, paths and dependencies as in a proposed plan. Overlap is not checked: fix units may own paths of
+  // integrated units, so a whole run can legitimately overlap.
+  for (const u of units) {
+    if (typeof u.title !== "string" || u.title.length > UNIT_LIMITS.title || typeof u.verify !== "string" || u.verify.length > UNIT_LIMITS.verifyChars) throw bad(`unit ${u.id} title or verification is not valid`);
+    if (!Array.isArray(u.ownedPaths) || !u.ownedPaths.length || u.ownedPaths.length > UNIT_LIMITS.ownedPaths || u.ownedPaths.some((x) => typeof x !== "string" || !x || x.length > UNIT_LIMITS.pathChars || x.startsWith("/") || x.split("/").includes(".."))) throw bad(`unit ${u.id} owned paths are not valid`);
+    if (!Array.isArray(u.dependsOn) || u.dependsOn.some((d) => !ids.has(d) || d === u.id)) throw bad(`unit ${u.id} depends on a unit the run does not have`);
+  }
 }
 
 export function newRun(id: string, task: Task, now: Date, coordinatorAgent: string, reviewer: string | null = null): SwarmRun {

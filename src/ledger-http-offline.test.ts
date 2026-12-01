@@ -8,7 +8,7 @@ import { Commands } from "./data/commands.ts";
 import { Deliverer } from "./application/delivery.ts";
 import { Store } from "./data/store.ts";
 import { MeshStore } from "./data/mesh.ts";
-import { LedgerStore } from "./data/ledger.ts";
+import { entryHash, LedgerStore } from "./data/ledger.ts";
 import { SwarmStore } from "./data/swarm.ts";
 import { newKeyPem, signerFromPem, type Signer } from "./data/host-key.ts";
 import { snapshotFetcher } from "./data/mesh-fetch.ts";
@@ -23,6 +23,9 @@ const TOKENS = { operator: "operator-token-0123456789", agent: "agent-token-0123
 const operatorKey = signerFromPem(newKeyPem());
 const intruder = signerFromPem(newKeyPem());
 
+// Hosts the test reports live to the ledger, and a clock offset for the ledger only (lease checks).
+const liveHosts = new Set<string>();
+let skew = 0;
 type Host = { name: string; signer: Signer; mesh: MeshUseCases; ledger: LedgerUseCases; swarm: SwarmUseCases; server: ReturnType<typeof serve> };
 const hosts: Host[] = [];
 
@@ -34,7 +37,7 @@ function start(name: string): Host {
   const fetchJson = snapshotFetcher(TOKENS.viewer);
   const mesh = meshUseCases({ store: new MeshStore(db), operatorKey: operatorKey.publicKey, self: { name, signer }, describe: () => ({ harnesses: [], models: [], maxAgents: 1, runningAgents: 0 }), fetchSnapshot: fetchJson });
   const swarm = swarmUseCases(new SwarmStore(db));
-  const ledger = ledgerUseCases({ store: new LedgerStore(db), membership: () => mesh.membership(), operatorKey: operatorKey.publicKey, self: { name, signer }, fetchEntries: fetchJson, onMovedAway: (runId, to, by) => { swarm.markMoved(runId, to, by); } });
+  const ledger = ledgerUseCases({ store: new LedgerStore(db), membership: () => mesh.membership(), operatorKey: operatorKey.publicKey, self: { name, signer }, fetchEntries: fetchJson, onMovedAway: (runId, to, by, move) => { swarm.markMoved(runId, to, by, move); }, hostLive: (host) => liveHosts.has(host), now: () => new Date(Date.now() + skew) });
   ledger.acceptOwnChain();
   const auth = new Auth(parseTokens(Object.entries(TOKENS).map(([role, t]) => tokenLine(`${role}-1`, t, role as "operator")).join("\n")));
   const server = serve({ fleet, store, control: { commands, deliverer: new Deliverer(commands, async () => ({ exitCode: 0, stdout: "", stderr: "" })), mesh, ledger, swarm } }, 0, { auth });
@@ -111,30 +114,57 @@ test("a gate decision counts by the operator key's signature, not by the token t
 // host comes back, it learns of the move from the peer's log and refuses every further write to its copy.
 test("a run whose host is lost is taken over by another host only by operator decision, and the old copy stops", async () => {
   const snap = (h: Host) => (runId: string) => h.swarm.snapshot(runId);
+  const mirror = (h: Host) => h.ledger.mirrorSwarm((after, limit) => h.swarm.events(after, limit), 50, snap(h));
   const coord = a.swarm.startIncarnation(op, "coord2");
   const w1 = a.swarm.startIncarnation(op, "w1");
   a.swarm.createRun(op, { runId: "r6", task: TASK, coordinator: "coord2" });
   const c = { kind: "agent" as const, role: "coordinator" as const, credential: { agent: "coord2", ...coord } };
-  const e = a.swarm.claimCoordinator(c, "r6", 600).run.coordinatorEpoch;
+  const w = { kind: "agent" as const, role: "worker" as const, credential: { agent: "w1", ...w1 } };
+  const e = a.swarm.claimCoordinator(c, "r6", 60).run.coordinatorEpoch;
   a.swarm.proposeDecomposition(c, "r6", e, [{ id: "u1", title: "one", ownedPaths: ["a"], dependsOn: [], verify: "true" }, { id: "u2", title: "two", ownedPaths: ["b"], dependsOn: [], verify: "true" }]);
   a.swarm.answerGate(op, "r6", "approve_decomposition", { state: "awaiting_decomposition_gate", revision: a.swarm.inspect("r6").run.revision });
+  mirror(a);
+  // The unit snapshot of the assignment, logged before the run snapshot that completes it: a move point between
+  // the two takes the previous complete state, never a run with half-updated units.
   a.swarm.assign(c, "r6", "u1", e, { agent: "w1", incarnation: w1.incarnation, seconds: 600 });
-  a.ledger.mirrorSwarm((after, limit) => a.swarm.events(after, limit), 50, snap(a));
+  mirror(a);
   await b.ledger.pullOnce();
   const head = b.ledger.head("ws4")!;
-  // ws4 is now considered lost. The operator signs a move of r6 to ws15, naming ws4's last entry ws15 holds.
   const t = Date.now();
-  const decision = { kind: "rehome", runId: "r6", from: "ws4", to: "ws15", fromSeq: head.seq, fromHash: head.hash, issuedAt: new Date(t - 1000).toISOString(), expiresAt: new Date(t + 600_000).toISOString(), note: "ws4 lost" };
+  const decision = { kind: "rehome", runId: "r6", from: "ws4", to: "ws15", fromSeq: head.seq, fromHash: head.hash, issuedAt: new Date(t - 1000).toISOString(), expiresAt: new Date(t + 900_000).toISOString(), note: "ws4 lost" };
+  const unitEntry = b.ledger.entries("ws4", 0, 500).entries.find((x) => x.body.type === "swarm.unit" && (x.body.data as { unit: { state: string } }).unit.state === "leased")!;
+  skew = 120_000;
+  const mid = b.ledger.checkRehome(operatorKey.sign({ ...decision, fromSeq: unitEntry.body.seq, fromHash: entryHash(unitEntry.body) }));
+  expect(mid.units.map((u) => [u.id, u.state])).toEqual([["u1", "offered"], ["u2", "offered"]]);
+  // A run snapshot whose manifest does not match the unit snapshots before it is not a complete state.
+  a.ledger.append("swarm.run", { run: { ...a.swarm.snapshot("r6")!.run, revision: 999 }, manifest: { u1: "0".repeat(64), u2: "0".repeat(64) } });
+  await b.ledger.pullOnce();
+  const torn = b.ledger.head("ws4")!;
+  expect(b.ledger.checkRehome(operatorKey.sign({ ...decision, fromSeq: torn.seq, fromHash: torn.hash })).run.revision).not.toBe(999);
+  skew = 0;
+  // After the cut, ws4 still took a write from its worker; ws15 has it but it was not part of the move.
+  a.swarm.start(w, "r6", "u1", 1);
+  mirror(a);
+  await b.ledger.pullOnce();
   const post = (h: Host, token: string, doc: unknown, runId = "r6") => fetch(`${h.server.url}api/swarm/runs/${runId}/rehome`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(doc) });
   expect((await post(b, TOKENS.viewer, operatorKey.sign(decision))).status).toBe(403);
   expect((await post(b, TOKENS.agent, intruder.sign(decision))).status).toBe(403);
   expect((await post(a, TOKENS.agent, operatorKey.sign(decision))).status).toBe(403);
-  expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, fromHash: "f".repeat(64) }))).status).toBe(409);
-  expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, fromSeq: head.seq + 50 }))).status).toBe(409);
+  const refusal = async (r: Promise<Response>) => { const x = await r; return [x.status, ((await x.json()) as { error: { message: string } }).error.message]; };
+  expect(await refusal(post(b, TOKENS.agent, operatorKey.sign({ ...decision, fromHash: "f".repeat(64) })))).toEqual([409, expect.stringContaining("another hash than the decision names")]);
+  expect(await refusal(post(b, TOKENS.agent, operatorKey.sign({ ...decision, fromSeq: head.seq + 50 })))).toEqual([409, expect.stringContaining("wait for replication")]);
   expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, runId: "nope" }), "nope")).status).toBe(400);
-  // Expired, or valid for more than a day, is refused.
-  expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, issuedAt: new Date(t - 7200_000).toISOString(), expiresAt: new Date(t - 1000).toISOString() }))).status).toBe(409);
+  expect(await refusal(post(b, TOKENS.agent, operatorKey.sign({ ...decision, issuedAt: new Date(t - 7200_000).toISOString(), expiresAt: new Date(t - 1000).toISOString() })))).toEqual([409, expect.stringContaining("rehome decision expired")]);
   expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, expiresAt: new Date(t + 25 * 3600_000).toISOString() }))).status).toBe(400);
+  // A host that still answers is not lost: nothing is moved off it.
+  liveHosts.add("ws4");
+  const live = await post(b, TOKENS.agent, operatorKey.sign(decision));
+  expect([live.status, ((await live.json()) as { error: { message: string } }).error.message]).toEqual([403, "ws4 is live; a run is moved only off a host that is lost"]);
+  liveHosts.delete("ws4");
+  // The coordinator lease in the snapshot still runs: wait for it to end.
+  const leased = await post(b, TOKENS.agent, operatorKey.sign(decision));
+  expect([leased.status, ((await leased.json()) as { error: { message: string } }).error.message]).toEqual([409, expect.stringContaining("coordinator lease of run r6 runs until")]);
+  skew = 120_000;
   expect((await post(b, TOKENS.agent, operatorKey.sign(decision), "other")).status).toBe(400);
   expect(b.swarm.list(100).some((r) => r.id === "r6")).toBe(false);
   const res = await post(b, TOKENS.agent, operatorKey.sign(decision));
@@ -143,24 +173,54 @@ test("a run whose host is lost is taken over by another host only by operator de
   expect(taken.run).toMatchObject({ state: "frozen", frozenFrom: "running", coordinator: null, movedFrom: "ws4" });
   expect(taken.units.find((u) => u.id === "u1")).toMatchObject({ state: "outcome_unknown", lease: null, epoch: 1 });
   expect(taken.units.find((u) => u.id === "u2")).toMatchObject({ state: "offered" });
-  // Only the operator adopts, whatever the route.
-  expect(() => b.swarm.adopt({ kind: "agent", role: "coordinator", credential: { agent: "coord2", ...coord } }, a.swarm.snapshot("r6")!, "ws4", "x")).toThrow("only the operator");
-  // Taking it over twice is refused.
+  const diverged = b.swarm.recentEvents("r6", 50).find((x) => x.kind === "diverged");
+  expect(diverged?.detail).toContain("running u1");
+  expect(() => b.swarm.adopt({ kind: "agent", role: "coordinator", credential: { agent: "coord2", ...coord } }, a.swarm.snapshot("r6")!, "ws4", { issuedAt: "x", sig: "x" }, "x")).toThrow("only the operator");
+  // The same decision again, or an older one, is refused once a move of the run is logged here.
   expect((await post(b, TOKENS.agent, operatorKey.sign(decision))).status).toBe(409);
-  // Nothing moves on ws15 until the operator transfers the coordinator lease there; the unit is not reassigned by itself.
+  expect((await post(b, TOKENS.agent, operatorKey.sign({ ...decision, issuedAt: new Date(t - 5000).toISOString() }))).status).toBe(409);
+  // A newer decision from ws4 is refused too: ws15's log says the run was last moved to ws15.
+  const wrongFrom = await refusal(post(b, TOKENS.agent, operatorKey.sign({ ...decision, issuedAt: new Date(t + 500).toISOString() })));
+  expect(wrongFrom).toEqual([400, "run r6 was last moved to ws15, not ws4"]);
+  // Nothing moves on ws15 until the operator transfers the coordinator lease there; the unit is not rerun.
+  // The work its worker finished is recorded as a late result and goes on to verification.
   const coordB = b.swarm.startIncarnation(op, "coord2");
   b.swarm.transferCoordinator(op, "r6", { agent: "coord2", incarnation: coordB.incarnation });
   expect(b.swarm.inspect("r6").run.state).toBe("running");
-  expect(b.swarm.inspect("r6").units.find((u) => u.id === "u1")!.state).toBe("outcome_unknown");
+  expect(() => b.swarm.submit(w, "r6", "u1", 1, "w1/u1", "c".repeat(40), "")).toThrow();
+  expect(b.swarm.lateResult(op, "r6", "u1", null, "w1/u1", "c".repeat(40), "pushed while ws4 was down")).toMatchObject({ state: "submitted", commit: "c".repeat(40), epoch: 1 });
   // ws4 comes back and copies ws15's log: it learns of the move and refuses writes to r6, also from its old workers.
-  b.ledger.mirrorSwarm((after, limit) => b.swarm.events(after, limit), 50, snap(b));
+  mirror(b);
   await a.ledger.pullOnce();
   expect(a.swarm.inspect("r6").run).toMatchObject({ movedTo: "ws15", coordinator: null });
-  const w = { kind: "agent" as const, role: "worker" as const, credential: { agent: "w1", ...w1 } };
-  expect(() => a.swarm.start(w, "r6", "u1", 1)).toThrow("was moved to ws15");
+  expect(a.swarm.inspect("r6").units.find((u) => u.id === "u1")).toMatchObject({ state: "outcome_unknown", lease: null });
+  expect(() => a.swarm.submit(w, "r6", "u1", 1, "w1/u1", "c".repeat(40), "")).toThrow("was moved to ws15");
   expect(() => a.swarm.claimCoordinator(c, "r6")).toThrow("was moved to ws15");
   expect(a.swarm.sweepOpen().failed).toEqual([]);
-  // A third pull changes nothing.
   await a.ledger.pullOnce();
   expect(a.swarm.recentEvents("r6", 50).filter((x) => x.kind === "moved")).toHaveLength(1);
+  // Later ws15 is lost and the operator moves the run back to ws4, from ws15's log.
+  skew = 400_000;
+  const headB = a.ledger.head("ws15")!;
+  const back = { ...decision, from: "ws15", to: "ws4", fromSeq: headB.seq, fromHash: headB.hash, issuedAt: new Date(t + 1000).toISOString(), note: "ws15 lost" };
+  // Moving from ws4 again is refused: the run was last moved to ws15.
+  expect((await post(a, TOKENS.agent, operatorKey.sign({ ...back, from: "ws4", fromSeq: a.ledger.head("ws4")!.seq, fromHash: a.ledger.head("ws4")!.hash }))).status).toBe(400);
+  const res2 = await post(a, TOKENS.agent, operatorKey.sign(back));
+  expect(res2.status).toBe(200);
+  expect(((await res2.json()) as { run: unknown }).run).toMatchObject({ state: "frozen", movedFrom: "ws15" });
+  expect(a.swarm.inspect("r6").run.movedTo).toBeUndefined();
+  expect(a.swarm.inspect("r6").units.find((u) => u.id === "u1")!.state).toBe("submitted");
+  // ws15 learns it; replaying the older ws4-to-ws15 entry on ws4 does not freeze the run there again.
+  mirror(a);
+  await b.ledger.pullOnce();
+  expect(b.swarm.inspect("r6").run.movedTo).toBe("ws4");
+  expect(a.swarm.markMoved("r6", "ws15", "replay", { issuedAt: decision.issuedAt, sig: "z" })).toBe(false);
+  // A rehome entry logged by a host that is not the decision's target moves nothing.
+  b.ledger.append("swarm.rehome", { decision: operatorKey.sign({ ...back, from: "ws4", to: "ws9", issuedAt: new Date(t + 2000).toISOString() }), outcome: "forged" });
+  await a.ledger.pullOnce();
+  expect(a.swarm.inspect("r6").run.movedTo).toBeUndefined();
+  // A run this host holds and has not given up is never replaced by an adopted copy.
+  const other = b.swarm.snapshot("r6")!;
+  expect(() => a.swarm.adopt(op, { ...other, run: { ...other.run, movedTo: undefined } }, "ws15", { issuedAt: new Date(t + 3000).toISOString(), sig: "z" }, "x")).toThrow("already exists here");
+  skew = 0;
 });

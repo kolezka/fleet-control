@@ -27,12 +27,27 @@ export class LedgerStore {
   }
 
   // Runs `decide(head, held)` and, when it says "append", stores the entry, all in one transaction.
-  put(doc: Signed<LogEntry>, hash: string, decide: (head: Head | null, held: { hash: string } | null) => "append" | "have"): "append" | "have" {
+  // `onAppend` runs in the same transaction, so what an entry causes here (a run marked moved) cannot be lost
+  // between storing it and acting on it: a throw rolls the entry back and the next pull brings it again.
+  put(doc: Signed<LogEntry>, hash: string, decide: (head: Head | null, held: { hash: string } | null) => "append" | "have", onAppend?: () => void): "append" | "have" {
     return this.db.transaction(() => {
       const verdict = decide(this.head(doc.body.host), this.held(doc.body.host, doc.body.seq));
-      if (verdict === "append") this.db.query("INSERT INTO ledger_entries (host, seq, hash, doc) VALUES (?, ?, ?, ?)").run(doc.body.host, doc.body.seq, hash, JSON.stringify(doc));
+      if (verdict === "append") {
+        this.db.query("INSERT INTO ledger_entries (host, seq, hash, doc) VALUES (?, ?, ?, ?)").run(doc.body.host, doc.body.seq, hash, JSON.stringify(doc));
+        onAppend?.();
+      }
       return verdict;
     }).immediate();
+  }
+
+  // Every held entry of one type, from all hosts, oldest first per host.
+  entriesOfType(type: string): Signed<LogEntry>[] {
+    return this.db.query<{ doc: string }, [string]>("SELECT doc FROM ledger_entries WHERE json_extract(doc, '$.body.type') = ? ORDER BY host, seq").all(type).map((r) => JSON.parse(r.doc));
+  }
+
+  // Own entries of one type after a seq.
+  ownOfTypeAfter(host: string, type: string, afterSeq: number): Signed<LogEntry>[] {
+    return this.db.query<{ doc: string }, [string, string, number]>("SELECT doc FROM ledger_entries WHERE host = ? AND json_extract(doc, '$.body.type') = ? AND seq > ? ORDER BY seq").all(host, type, afterSeq).map((r) => JSON.parse(r.doc));
   }
 
   // Builds the next own entry from the current head and stores it, in one transaction.

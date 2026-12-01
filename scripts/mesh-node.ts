@@ -43,7 +43,8 @@ const ledger = ledgerUseCases({
   operatorKey: settings.operatorKey,
   self: { name: settings.name, signer },
   fetchEntries: snapshotFetcher(peerToken),
-  onMovedAway: (runId, to, by) => { if (swarmRef().markMoved(runId, to, by)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
+  onMovedAway: (runId, to, by, move) => { if (swarmRef().markMoved(runId, to, by, move)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
+  hostLive: (host) => mesh.status().hosts.some((h) => h.name === host && h.status === "live"),
 });
 const swarm = swarmUseCases(new SwarmStore(store.db));
 const fleet = { screen: async () => "", status: async () => ({ sessions: [] }) } as never;
@@ -52,6 +53,8 @@ const server = serve({ fleet, store, control: { commands, deliverer: new Deliver
 });
 console.log(`mesh node ${settings.name} on ${server.url} key ${signer.publicKey}`);
 const round = async () => {
+  // Same as the host service: expire leases and freeze runs whose coordinator lease ran out.
+  try { for (const f of swarm.sweepOpen().failed) console.error(`swarm sweep ${f.runId}: ${f.error}`); } catch (e) { console.error(`swarm sweep: ${e instanceof Error ? e.message : String(e)}`); }
   try { mesh.publishSelf(); } catch (e) { console.warn(`publish: ${e instanceof Error ? e.message : String(e)}`); }
   for (const p of await mesh.gossipOnce()) {
     if (!p.ok) console.warn(`pull ${p.host}: ${p.error}`);

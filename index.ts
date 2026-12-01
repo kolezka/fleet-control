@@ -226,7 +226,8 @@ const meshSetup = () => {
     operatorKey: settings.operatorKey,
     self: { name: settings.name, signer },
     fetchEntries: snapshotFetcher(peerToken),
-    onMovedAway: (runId, to, by) => { if (swarmRef().markMoved(runId, to, by)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
+    onMovedAway: (runId, to, by, move) => { if (swarmRef().markMoved(runId, to, by, move)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
+    hostLive: (host) => mesh.status().hosts.some((h) => h.name === host && h.status === "live"),
   });
   console.log(`mesh on as ${settings.name}, host key ${signer.publicKey}`);
   let running = false;

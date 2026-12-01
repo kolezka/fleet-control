@@ -13,6 +13,9 @@ export type SwarmTx = {
   insertRun(run: SwarmRun): void;
   saveUnit(unit: WorkUnit): void;
   insertUnit(unit: WorkUnit): void;
+  // Stores a run taken over from another host. A copy held here that was moved away is replaced (the run comes
+  // back); its events stay. Any other existing run with the id is refused.
+  adoptRows(run: SwarmRun, units: WorkUnit[]): void;
   event(runId: string, unitId: string | null, kind: string, actor: string, detail: string): void;
 };
 
@@ -90,11 +93,26 @@ export class SwarmStore {
       insertUnit: (unit) => {
         this.db.query("INSERT INTO swarm_units (run_id, id, doc) VALUES (?, ?, ?)").run(unit.runId, unit.id, JSON.stringify(unit));
       },
+      adoptRows: (run, units) => {
+        const held = this.db.query<{ doc: string }, [string]>("SELECT doc FROM swarm_runs WHERE id = ?").get(run.id);
+        if (held) {
+          const old = JSON.parse(held.doc) as SwarmRun;
+          if (!old.movedTo) throw new SwarmError("state", `run ${run.id} already exists here`);
+          const revision = Math.max(old.revision ?? 0, run.revision) + 1;
+          this.db.query("UPDATE swarm_runs SET doc = ?, updated_at = ? WHERE id = ?").run(JSON.stringify({ ...run, revision }), this.now().toISOString(), run.id);
+          this.db.query("DELETE FROM swarm_units WHERE run_id = ?").run(run.id);
+        } else {
+          this.db.query("INSERT INTO swarm_runs (id, doc, updated_at) VALUES (?, ?, ?)").run(run.id, JSON.stringify(run), this.now().toISOString());
+        }
+        for (const u of units) this.db.query("INSERT INTO swarm_units (run_id, id, doc) VALUES (?, ?, ?)").run(u.runId, u.id, JSON.stringify(u));
+      },
       event: (runId, unitId, kind, actor, detail) => {
         this.db.query("INSERT INTO swarm_events (run_id, unit_id, kind, actor, detail, at) VALUES (?, ?, ?, ?, ?, ?)").run(runId, unitId, kind, actor, detail, this.now().toISOString());
       },
     };
-    return this.db.transaction(() => fn(tx)).immediate();
+    // Inside another transaction on this database (a log entry being stored) it joins it.
+    const run = this.db.transaction(() => fn(tx));
+    return this.db.inTransaction ? run() : run.immediate();
   }
 
   run(id: string): SwarmRun | null {

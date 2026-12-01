@@ -2,8 +2,8 @@
 // copies of every member's chain from every peer, from where its copy ends. Each copied entry is checked:
 // signature, member key, and link to the previous entry. Swarm events are mirrored into the own chain, and
 // operator-signed gate decisions are applied to a run held here and logged, so their proof travels with the log.
-import { acceptGate, acceptRehome, checkLink, GENESIS, parseEntry, parseRehome, type GateDecision, type Head, type LogEntry, type RehomeDecision } from "../domain/ledger.ts";
-import type { SwarmRun, WorkUnit } from "../domain/swarm.ts";
+import { acceptGate, acceptRehome, checkLink, GENESIS, MAX_DATA_BYTES, parseEntry, parseRehome, type GateDecision, type Head, type LogEntry, type RehomeDecision } from "../domain/ledger.ts";
+import { leaseLive, type MoveMark, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
 import { keyForEntry, MeshError, type Membership, type Signed } from "../domain/mesh.ts";
 import { createHash } from "node:crypto";
 import { verifySigned, type Signer } from "../data/host-key.ts";
@@ -35,22 +35,34 @@ export function ledgerUseCases(deps: {
   fetchEntries: FetchEntries;
   now?: () => Date;
   // Called for each copied entry that records a run moved off this host, after its operator signature checks.
-  onMovedAway?: (runId: string, to: string, by: string) => void;
+  // Runs inside the transaction that stores the entry; a throw rolls the entry back.
+  onMovedAway?: (runId: string, to: string, by: string, move: MoveMark) => void;
+  // Whether a member host's capability descriptor is live now. A run is not moved off a host that is.
+  hostLive?: (host: string) => boolean;
 }) {
   const { store, self } = deps;
   // Hash of the last snapshot logged per run and unit in this process, so unchanged state is not logged again.
   const logged = new Map<string, string>();
   // A snapshot too big for one entry is replaced by a marker with its hash, so the mirror goes on and a later
   // takeover of that run fails with a clear reason instead of using an older snapshot.
-  const logSnapshot = (key: string, type: "swarm.run" | "swarm.unit", data: { run?: SwarmRun; unit?: WorkUnit }) => {
+  // Data that would not fit one entry is replaced by a marker with its hash (checked by size, before signing).
+  // A unit marker leaves the unit out of the manifest's matching set, so a takeover from that point fails.
+  const logSnapshot = (key: string, type: "swarm.run" | "swarm.unit", data: unknown) => {
     const h = canon(data);
     if (logged.get(key) === h) return;
-    try { append(type, data); }
-    catch (e) {
-      if (!(e instanceof MeshError && e.kind === "invalid" && e.message.includes("entry data is over"))) throw e;
-      append("swarm.snapshot_too_big", { key, sha256: h, bytes: Buffer.byteLength(JSON.stringify(data), "utf8") });
-    }
+    const bytes = Buffer.byteLength(JSON.stringify(data), "utf8");
+    if (bytes > MAX_DATA_BYTES) {
+      append("swarm.snapshot_too_big", { key, sha256: h, bytes });
+      console.warn(`ledger: ${key} is ${bytes} bytes, over one log entry; that run cannot be taken over from this point`);
+    } else append(type, data);
     logged.set(key, h);
+  };
+  // Units first, then the run with a manifest of every unit's hash, so a run snapshot is complete only when
+  // all of its units were logged before it.
+  const logRun = (snap: { run: SwarmRun; units: WorkUnit[] }) => {
+    for (const u of snap.units) logSnapshot(`unit:${u.runId}/${u.id}`, "swarm.unit", { unit: u });
+    const manifest = Object.fromEntries(snap.units.map((u) => [u.id, canon({ unit: u })]));
+    logSnapshot(`run:${snap.run.id}`, "swarm.run", { run: snap.run, manifest });
   };
   const now = deps.now ?? (() => new Date());
   const memberKey = (host: string) => deps.membership()?.hosts.find((h) => h.name === host)?.key;
@@ -85,19 +97,26 @@ export function ledgerUseCases(deps: {
       if (held && held.hash === hash) return "have";
       throw new MeshError("fork", `peer offered ${self.name}#${entry.seq}, which differs from what this host wrote`);
     }
-    const verdict = store.put({ ...signed, body: entry }, hash, (head, held) => checkLink(head, held, entry, hash, signed.signer, keyForEntry(deps.membership(), entry.host, entry.seq)));
-    if (verdict === "append" && entry.type === "swarm.rehome") movedAway(entry);
-    return verdict;
+    return store.put({ ...signed, body: entry }, hash, (head, held) => checkLink(head, held, entry, hash, signed.signer, keyForEntry(deps.membership(), entry.host, entry.seq)),
+      entry.type === "swarm.rehome" ? () => movedAway(entry) : undefined);
   };
 
-  // A copied rehome entry moving a run off this host stops this host from writing to the run.
+  // A rehome entry logged by the host a run was moved to. Any host holding that run marks its copy moved when
+  // the move is later than its own (markMoved decides), so the run has one live copy. Only the target logs the
+  // decision, after adopting the run in the same transaction. A malformed decision is reported and skipped;
+  // an error from marking the run rolls the entry back, so it is retried with the next pull.
   const movedAway = (entry: LogEntry) => {
+    let d: RehomeDecision, sig: string;
     try {
-      const d = parseRehome(verifySigned((entry.data as { decision?: unknown })?.decision), deps.operatorKey);
-      if (d.from === self.name && entry.host === d.to) deps.onMovedAway?.(d.runId, d.to, `operator key via ${entry.host}#${entry.seq}`);
+      const signed = verifySigned((entry.data as { decision?: unknown })?.decision);
+      d = parseRehome(signed, deps.operatorKey);
+      sig = signed.sig;
     } catch (e) {
       console.warn(`ledger: rehome entry ${entry.host}#${entry.seq} not applied: ${e instanceof Error ? e.message : String(e)}`);
+      return;
     }
+    if (entry.host !== d.to || entry.host === self.name) return;
+    deps.onMovedAway?.(d.runId, d.to, `operator key via ${entry.host}#${entry.seq}`, { issuedAt: d.issuedAt, sig });
   };
 
   // Pulls one host's chain from one peer, from where our copy ends. Throws on a fetch or page format failure.
@@ -184,10 +203,7 @@ export function ledgerUseCases(deps: {
         const batch = events(store.cursor("swarm"), PAGE);
         for (const e of batch) {
           const snap = snapshot?.(e.runId);
-          if (snap) {
-            logSnapshot(`run:${snap.run.id}`, "swarm.run", { run: snap.run });
-            for (const u of snap.units) logSnapshot(`unit:${u.runId}/${u.id}`, "swarm.unit", { unit: u });
-          }
+          if (snap) logRun(snap);
           append("swarm.event", bounded(e), () => store.setCursor("swarm", e.seq));
           n++;
         }
@@ -212,30 +228,59 @@ export function ledgerUseCases(deps: {
       const held = store.held(decision.from, decision.fromSeq);
       if (!held) throw new MeshError("stale", `this host does not hold ${decision.from}#${decision.fromSeq} yet; wait for replication`);
       if (held.hash !== decision.fromHash) throw new MeshError("fork", `${decision.from}#${decision.fromSeq} held here has another hash than the decision names`);
-      let run: SwarmRun | null = null;
-      const units = new Map<string, WorkUnit>();
+      // A run can only be moved off a host that is not answering; otherwise both copies would take writes.
+      if (deps.hostLive?.(decision.from)) throw new MeshError("forbidden", `${decision.from} is live; a run is moved only off a host that is lost`);
+      // Every move of this run held here must be older than this one, and `from` must be where the latest
+      // of them put it (or the run never moved).
+      const mark = { issuedAt: decision.issuedAt, sig: signed.sig };
+      let latest: { d: RehomeDecision; mark: MoveMark } | null = null;
+      for (const e of store.entriesOfType("swarm.rehome")) {
+        let d: RehomeDecision, s: Signed<unknown>;
+        try { s = verifySigned((e.body.data as { decision?: unknown }).decision); d = parseRehome(s, deps.operatorKey); } catch { continue; }
+        if (d.runId !== decision.runId || e.body.host !== d.to) continue;
+        const m = { issuedAt: d.issuedAt, sig: s.sig };
+        if (m.issuedAt > mark.issuedAt || (m.issuedAt === mark.issuedAt && m.sig >= mark.sig)) throw new MeshError("stale", `run ${decision.runId} was already moved by a decision issued ${d.issuedAt} (${d.from} to ${d.to})`);
+        if (!latest || m.issuedAt > latest.mark.issuedAt || (m.issuedAt === latest.mark.issuedAt && m.sig > latest.mark.sig)) latest = { d, mark: m };
+      }
+      if (latest && latest.d.to !== decision.from) throw new MeshError("invalid", `run ${decision.runId} was last moved to ${latest.d.to}, not ${decision.from}`);
+      // Newest complete snapshot at or before fromSeq: a run snapshot whose manifest matches the unit snapshots
+      // logged before it. Scans back from fromSeq a page at a time.
+      const units = new Map<string, { unit: WorkUnit; h: string }>();
+      const entries: Signed<LogEntry>[] = [];
       for (let after = 0; after < decision.fromSeq; ) {
         const page = store.entriesAfter(decision.from, after, PAGE);
         if (!page.entries.length) break;
-        for (const e of page.entries) {
-          if (e.body.seq > decision.fromSeq) break;
-          after = e.body.seq;
-          const data = e.body.data as { run?: SwarmRun; unit?: WorkUnit; decision?: unknown };
-          if (e.body.type === "swarm.run" && data.run?.id === decision.runId) run = data.run;
-          if (e.body.type === "swarm.unit" && data.unit?.runId === decision.runId) units.set(data.unit.id, data.unit);
-          const big = data as { key?: string };
-          if (e.body.type === "swarm.snapshot_too_big" && (big.key === `run:${decision.runId}` || big.key?.startsWith(`unit:${decision.runId}/`))) {
-            throw new MeshError("invalid", `${decision.from}#${e.body.seq} could not log ${big.key} (too big); this run cannot be taken over from the log`);
-          }
-          if (e.body.type === "swarm.rehome") {
-            const d = parseRehome(verifySigned(data.decision), deps.operatorKey);
-            if (d.runId === decision.runId) run = null, units.clear();
-          }
-        }
+        for (const e of page.entries) { if (e.body.seq > decision.fromSeq) break; entries.push(e); after = e.body.seq; }
         if (!page.more) break;
       }
-      if (!run) throw new MeshError("invalid", `${decision.from}'s log up to #${decision.fromSeq} holds no snapshot of run ${decision.runId}`);
-      return { decision, signed, run, units: [...units.values()] };
+      let found: { run: SwarmRun; units: WorkUnit[] } | null = null;
+      for (const e of entries) {
+        const data = e.body.data as { run?: SwarmRun; unit?: WorkUnit; manifest?: Record<string, string>; key?: string };
+        if (e.body.type === "swarm.unit" && data.unit?.runId === decision.runId) units.set(data.unit.id, { unit: data.unit, h: canon({ unit: data.unit }) });
+        if (e.body.type === "swarm.snapshot_too_big" && data.key?.startsWith(`unit:${decision.runId}/`)) units.delete(data.key.slice(`unit:${decision.runId}/`.length));
+        if (e.body.type === "swarm.run" && data.run?.id === decision.runId && data.manifest && typeof data.manifest === "object") {
+          const ids = Object.keys(data.manifest);
+          const complete = ids.length === units.size && ids.every((id) => units.get(id)?.h === data.manifest![id]);
+          // A run snapshot that does not match the units before it is skipped; the last complete one stands.
+          if (complete) found = { run: data.run, units: ids.map((id) => units.get(id)!.unit) };
+        }
+        if (e.body.type === "swarm.snapshot_too_big" && data.key === `run:${decision.runId}`) found = null;
+      }
+      if (!found) throw new MeshError("invalid", `${decision.from}'s log up to #${decision.fromSeq} holds no complete snapshot of run ${decision.runId}; name a later entry or check for snapshots too big to log`);
+      // A coordinator lease that was live at the snapshot and is still live now means the run may be moving.
+      if (found.run.coordinator && leaseLive(found.run.coordinator, now())) throw new MeshError("stale", `coordinator lease of run ${decision.runId} runs until ${found.run.coordinator.expiresAt}; wait for it to end`);
+      return { decision, signed, run: found.run, units: found.units };
+    },
+
+    // Swarm events the source host logged for a run after the point it was moved from. They happened on a
+    // copy that is no longer live; the target reports them for the coordinator or operator to look at.
+    divergedAfter(from: string, fromSeq: number, runId: string): { seq: number; kind: string; detail: string }[] {
+      const out: { seq: number; kind: string; detail: string }[] = [];
+      for (const e of store.ownOfTypeAfter(from, "swarm.event", fromSeq)) {
+        const ev = e.body.data as { runId?: string; kind?: string; unitId?: string | null; detail?: string };
+        if (ev.runId === runId && ev.kind !== "moved") out.push({ seq: e.body.seq, kind: `${ev.kind}${ev.unitId ? ` ${ev.unitId}` : ""}`, detail: String(ev.detail ?? "").slice(0, 300) });
+      }
+      return out;
     },
     logRehome: (signed: Signed<unknown>, outcome: string) => append("swarm.rehome", { decision: signed, outcome }),
 
