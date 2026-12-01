@@ -14,6 +14,7 @@ import {
   newRun,
   pathsOutsideOwnership,
   readyUnits,
+  recordSpend,
   renewCoordinator,
   renewLease,
   startUnit,
@@ -29,12 +30,14 @@ const T0 = new Date("2026-12-01T08:00:00Z");
 const at = (s: number) => new Date(T0.getTime() + s * 1000);
 const SHA = "a".repeat(40);
 const SHA2 = "b".repeat(40);
+const SHA3 = "c".repeat(40);
 const task: Task = { id: "t1", title: "fixture", acceptance: ["tests pass"], repository: "https://github.com/kolezka/spiderfoottoe", baseCommit: SHA, labels: [], limits: { maxAgents: 5, maxWallHours: 48, maxSpendUsd: 1000, maxFixRounds: 2 } };
 const operator: Actor = { role: "operator", name: "owner", incarnation: "op" };
 const coord: Actor = { role: "coordinator", name: "coord", incarnation: "c1" };
 const w1: Actor = { role: "worker", name: "w1", incarnation: "w1-a" };
 const w1b: Actor = { role: "worker", name: "w1", incarnation: "w1-b" };
 const w2: Actor = { role: "worker", name: "w2", incarnation: "w2-a" };
+const E = 1; // coordinator epoch after the first claim
 
 const kind = (fn: () => unknown) => {
   try {
@@ -49,8 +52,8 @@ const kind = (fn: () => unknown) => {
 function running(): { run: SwarmRun; units: WorkUnit[] } {
   let run = newRun("r1", task, T0);
   run = claimCoordinator(run, coord, T0, 600);
-  run = moveRun(run, coord, "propose_decomposition", T0);
-  run = moveRun(run, operator, "approve_decomposition", T0);
+  run = moveRun(run, coord, E, "propose_decomposition", T0);
+  run = moveRun(run, operator, null, "approve_decomposition", T0);
   const units = validateUnitPlan("r1", [
     { id: "u1", title: "a", ownedPaths: ["src/a"], dependsOn: [], verify: "bun test src/a" },
     { id: "u2", title: "b", ownedPaths: ["src/b.ts"], dependsOn: ["u1"], verify: "bun test src/b.ts" },
@@ -58,54 +61,76 @@ function running(): { run: SwarmRun; units: WorkUnit[] } {
   return { run, units };
 }
 
+// Assigns u1 to w1, starts it and submits commit SHA2.
+function submitted(seconds = 60) {
+  const { run, units } = running();
+  const a = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a", seconds }, T0);
+  const s = submitUnit(a.run, startUnit(a.run, a.unit, w1, a.unit.epoch, at(1)), w1, a.unit.epoch, "w1/u1", SHA2, at(2));
+  return { run: a.run, unit: s, units: [s, units[1]!] };
+}
+
 describe("epoch fencing", () => {
   test("a write with an older epoch is refused after reassignment", () => {
-    const { run } = running();
-    let { units } = running();
-    let r = assignUnit(run, units[0]!, coord, { agent: "w1", incarnation: "w1-a", seconds: 60 }, T0);
+    const { run, units } = running();
+    let r = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a", seconds: 60 }, T0);
     const firstEpoch = r.unit.lease!.epoch;
-    const u = expireLeases([startUnit(r.unit, w1, firstEpoch, at(1))], at(61))[0]!;
+    const u = expireLeases([startUnit(r.run, r.unit, w1, firstEpoch, at(1))], at(61))[0]!;
     expect(u.state).toBe("outcome_unknown");
-    r = assignUnit(r.run, u, coord, { agent: "w2", incarnation: "w2-a", seconds: 60 }, at(62));
+    r = assignUnit(r.run, [u, units[1]!], "u1", coord, E, { agent: "w2", incarnation: "w2-a", seconds: 60 }, at(62));
     expect(r.unit.lease!.epoch).toBeGreaterThan(firstEpoch);
-    // The first holder comes back and tries to submit under its old epoch.
-    expect(kind(() => submitUnit(r.unit, w1, firstEpoch, "w1/u1", SHA2, at(63)))).toBe("stale_epoch");
-    expect(kind(() => renewLease(r.unit, w1, firstEpoch, at(63)))).toBe("stale_epoch");
-    units = [r.unit];
-    expect(units[0]!.lease!.holder).toBe("w2");
+    expect(r.unit.lease!.holder).toBe("w2");
+    // The first holder comes back and tries to write under its old epoch.
+    expect(kind(() => submitUnit(r.run, r.unit, w1, firstEpoch, "w1/u1", SHA2, at(63)))).toBe("stale_epoch");
+    expect(kind(() => renewLease(r.run, r.unit, w1, firstEpoch, at(63)))).toBe("stale_epoch");
   });
 
   test("a newer incarnation of the same agent name does not inherit the lease", () => {
     const { run, units } = running();
-    const r = assignUnit(run, units[0]!, coord, { agent: "w1", incarnation: "w1-a" }, T0);
-    expect(kind(() => startUnit(r.unit, w1b, r.unit.lease!.epoch, at(1)))).toBe("forbidden");
-    expect(kind(() => startUnit(r.unit, w2, r.unit.lease!.epoch, at(1)))).toBe("forbidden");
+    const r = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a" }, T0);
+    expect(kind(() => startUnit(r.run, r.unit, w1b, r.unit.lease!.epoch, at(1)))).toBe("forbidden");
+    expect(kind(() => startUnit(r.run, r.unit, w2, r.unit.lease!.epoch, at(1)))).toBe("forbidden");
   });
 
   test("a holder whose lease ran out cannot write even with the current epoch", () => {
     const { run, units } = running();
-    const r = assignUnit(run, units[0]!, coord, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
-    const u = startUnit(r.unit, w1, r.unit.lease!.epoch, at(1));
-    expect(kind(() => submitUnit(u, w1, u.lease!.epoch, "w1/u1", SHA2, at(10)))).toBe("lease_expired");
-    expect(kind(() => renewLease(u, w1, u.lease!.epoch, at(11)))).toBe("lease_expired");
+    const r = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
+    const u = startUnit(r.run, r.unit, w1, r.unit.lease!.epoch, at(1));
+    expect(kind(() => submitUnit(r.run, u, w1, u.lease!.epoch, "w1/u1", SHA2, at(10)))).toBe("lease_expired");
+    expect(kind(() => renewLease(r.run, u, w1, u.lease!.epoch, at(11)))).toBe("lease_expired");
   });
 
-  test("renewal keeps the epoch and extends expiry", () => {
+  test("renewal keeps the epoch, extends expiry and refuses out-of-range seconds", () => {
     const { run, units } = running();
-    const r = assignUnit(run, units[0]!, coord, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
-    const u = renewLease(r.unit, w1, r.unit.lease!.epoch, at(5), 30);
+    const r = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
+    const u = renewLease(r.run, r.unit, w1, r.unit.lease!.epoch, at(5), 30);
     expect(u.lease!.epoch).toBe(r.unit.lease!.epoch);
     expect(u.lease!.expiresAt).toBe(at(35).toISOString());
+    expect(kind(() => renewLease(r.run, r.unit, w1, r.unit.epoch, at(5), 901))).toBe("invalid");
+    expect(kind(() => renewLease(r.run, r.unit, w1, r.unit.epoch, at(5), 0))).toBe("invalid");
+    expect(kind(() => assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "x", seconds: 1e9 }, T0))).toBe("invalid");
+  });
+
+  test("submission ends the lease", () => {
+    const { unit } = submitted();
+    expect(unit.lease).toBeNull();
+    expect(unit.commit).toBe(SHA2);
+  });
+
+  test("submission checks branch and commit", () => {
+    const { run, units } = running();
+    const a = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a" }, T0);
+    const r = startUnit(a.run, a.unit, w1, a.unit.epoch, at(1));
+    for (const b of ["a..b", "-x", "/x", "has space", ""]) expect(kind(() => submitUnit(a.run, r, w1, a.unit.epoch, b, SHA2, at(2)))).toBe("invalid");
+    expect(kind(() => submitUnit(a.run, r, w1, a.unit.epoch, "ok/branch", "abc", at(2)))).toBe("invalid");
   });
 });
 
 describe("lease expiry never requeues", () => {
   test("an expired leased or running unit becomes outcome_unknown, not offered", () => {
     const { run, units } = running();
-    const a = assignUnit(run, units[0]!, coord, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
-    const leased = a.unit;
-    const runningUnit = startUnit(leased, w1, leased.lease!.epoch, at(1));
-    const out = expireLeases([leased, runningUnit], at(10));
+    const a = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
+    const runningUnit = startUnit(a.run, a.unit, w1, a.unit.epoch, at(1));
+    const out = expireLeases([a.unit, runningUnit], at(10));
     expect(out.map((u) => u.state)).toEqual(["outcome_unknown", "outcome_unknown"]);
     expect(out.every((u) => u.lease === null)).toBe(true);
     expect(readyUnits(out)).toEqual([]);
@@ -113,25 +138,37 @@ describe("lease expiry never requeues", () => {
 
   test("a live lease is left alone and submitted units are not touched", () => {
     const { run, units } = running();
-    const a = assignUnit(run, units[0]!, coord, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
-    const s = submitUnit(startUnit(a.unit, w1, a.unit.lease!.epoch, at(1)), w1, a.unit.lease!.epoch, "w1/u1", SHA2, at(2));
-    const out = expireLeases([a.unit, s], at(9));
-    expect(out.map((u) => u.state)).toEqual(["leased", "submitted"]);
+    const a = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
+    const s = submitUnit(a.run, startUnit(a.run, a.unit, w1, a.unit.epoch, at(1)), w1, a.unit.epoch, "w1/u1", SHA2, at(2));
+    expect(expireLeases([a.unit, s], at(9)).map((u) => u.state)).toEqual(["leased", "submitted"]);
     expect(expireLeases([s], at(9999))[0]!.state).toBe("submitted");
   });
 
   test("a worker cannot claim an outcome_unknown unit by itself", () => {
     const { run, units } = running();
-    const a = assignUnit(run, units[0]!, coord, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
+    const a = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
     const [u] = expireLeases([a.unit], at(10));
-    expect(kind(() => assignUnit(a.run, u!, w2, { agent: "w2", incarnation: "w2-a" }, at(11)))).toBe("forbidden");
+    expect(kind(() => assignUnit(a.run, [u!, units[1]!], "u1", w2, E, { agent: "w2", incarnation: "w2-a" }, at(11)))).toBe("forbidden");
   });
 
   test("dropping a unit that is still leased is refused", () => {
     const { run, units } = running();
-    const a = assignUnit(run, units[0]!, coord, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
-    expect(kind(() => dropUnit(a.run, a.unit, coord, at(1)))).toBe("state");
-    expect(dropUnit(a.run, expireLeases([a.unit], at(10))[0]!, coord, at(11)).state).toBe("dropped");
+    const a = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a", seconds: 10 }, T0);
+    expect(kind(() => dropUnit(a.run, a.unit, coord, E, at(1)))).toBe("state");
+    expect(dropUnit(a.run, expireLeases([a.unit], at(10))[0]!, coord, E, at(11)).state).toBe("dropped");
+  });
+
+  test("only offered or outcome_unknown units can be assigned", () => {
+    const { run, units } = running();
+    for (const state of ["leased", "running", "submitted", "verified", "integrated", "dropped"] as const) {
+      expect(kind(() => assignUnit(run, [{ ...units[0]!, state }, units[1]!], "u1", coord, E, { agent: "w1", incarnation: "x" }, T0))).toBe("state");
+    }
+  });
+
+  test("a unit waits for its dependencies", () => {
+    const { run, units } = running();
+    expect(kind(() => assignUnit(run, units, "u2", coord, E, { agent: "w1", incarnation: "x" }, T0))).toBe("state");
+    expect(assignUnit(run, [{ ...units[0]!, state: "verified" }, units[1]!], "u2", coord, E, { agent: "w1", incarnation: "x" }, T0).unit.state).toBe("leased");
   });
 });
 
@@ -141,14 +178,29 @@ describe("coordinator lease and failover", () => {
     const frozen = freezeIfCoordinatorLost(run, at(600));
     expect(frozen.state).toBe("frozen");
     expect(frozen.coordinator).toBeNull();
-    // Old coordinator cannot act, and cannot reclaim a run that already had a coordinator.
-    expect(kind(() => assignUnit(frozen, units[0]!, coord, { agent: "w1", incarnation: "w1-a" }, at(601)))).toBe("forbidden");
+    expect(kind(() => assignUnit(frozen, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a" }, at(601)))).toBe("forbidden");
+    expect(kind(() => assignUnit(frozen, units, "u1", operator, null, { agent: "w1", incarnation: "w1-a" }, at(601)))).toBe("state");
     expect(kind(() => claimCoordinator(frozen, { ...coord, incarnation: "c2" }, at(601)))).toBe("state");
     expect(kind(() => transferCoordinator(frozen, coord, { agent: "c2", incarnation: "c2" }, at(601)))).toBe("forbidden");
     const moved = transferCoordinator(frozen, operator, { agent: "coord2", incarnation: "c2" }, at(602));
     expect(moved.state).toBe("running");
     expect(moved.coordinatorEpoch).toBe(2);
     expect(kind(() => renewCoordinator(moved, coord, 1, at(603)))).toBe("stale_epoch");
+    // The old coordinator cannot act after the transfer, even with a matching epoch number.
+    expect(kind(() => moveRun(moved, coord, 2, "start_integration", at(603), units))).toBe("forbidden");
+  });
+
+  test("a transfer resumes the state the run froze in, so no gate is skipped", () => {
+    let run = newRun("r1", task, T0);
+    run = claimCoordinator(run, coord, T0, 60);
+    run = moveRun(run, coord, E, "propose_decomposition", T0);
+    const frozen = freezeIfCoordinatorLost(run, at(60));
+    expect(frozen.frozenFrom).toBe("awaiting_decomposition_gate");
+    const moved = transferCoordinator(frozen, operator, { agent: "c2", incarnation: "c2" }, at(61));
+    expect(moved.state).toBe("awaiting_decomposition_gate");
+    expect(moved.frozenFrom).toBeNull();
+    const reviewing = freezeIfCoordinatorLost({ ...run, state: "reviewing" }, at(60));
+    expect(transferCoordinator(reviewing, operator, { agent: "c2", incarnation: "c2" }, at(61)).state).toBe("reviewing");
   });
 
   test("a live coordinator lease does not freeze", () => {
@@ -158,7 +210,63 @@ describe("coordinator lease and failover", () => {
 
   test("an expired coordinator cannot assign before the sweep runs", () => {
     const { run, units } = running();
-    expect(kind(() => assignUnit(run, units[0]!, coord, { agent: "w1", incarnation: "w1-a" }, at(600)))).toBe("lease_expired");
+    expect(kind(() => assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a" }, at(600)))).toBe("lease_expired");
+  });
+
+  test("coordinator writes carry its epoch", () => {
+    const { run, units } = running();
+    expect(kind(() => assignUnit(run, units, "u1", coord, 0, { agent: "w1", incarnation: "x" }, T0))).toBe("stale_epoch");
+    expect(kind(() => assignUnit(run, units, "u1", coord, null, { agent: "w1", incarnation: "x" }, T0))).toBe("stale_epoch");
+    expect(kind(() => moveRun(run, coord, 2, "start_integration", T0, units))).toBe("stale_epoch");
+  });
+
+  test("only a coordinator agent can claim, and renewal checks holder, expiry and seconds", () => {
+    const fresh = newRun("r1", task, T0);
+    expect(kind(() => claimCoordinator(fresh, w1, T0))).toBe("forbidden");
+    expect(kind(() => claimCoordinator(fresh, coord, T0, 1e9))).toBe("invalid");
+    const run = claimCoordinator(fresh, coord, T0, 60);
+    expect(kind(() => renewCoordinator(run, { ...coord, incarnation: "c9" }, 1, at(1)))).toBe("forbidden");
+    expect(kind(() => renewCoordinator(run, coord, 1, at(60)))).toBe("lease_expired");
+    expect(kind(() => renewCoordinator(run, coord, 1, at(1), 1e9))).toBe("invalid");
+    expect(renewCoordinator(run, coord, 1, at(1), 120).coordinator!.expiresAt).toBe(at(121).toISOString());
+    expect(kind(() => transferCoordinator(run, operator, { agent: "c2", incarnation: "c2" }, at(1), 1e9))).toBe("invalid");
+  });
+});
+
+describe("closed runs", () => {
+  test("nothing is written once a run is stopped", () => {
+    const s = submitted(600);
+    const a = assignUnit(s.run, [{ ...s.unit, state: "verified" }, s.units[1]!], "u2", coord, E, { agent: "w2", incarnation: "w2-a", seconds: 600 }, at(3));
+    const stopped = moveRun(a.run, operator, null, "stop", at(4));
+    expect(stopped.coordinator).toBeNull();
+    expect(kind(() => startUnit(stopped, a.unit, w2, a.unit.epoch, at(5)))).toBe("state");
+    expect(kind(() => renewLease(stopped, a.unit, w2, a.unit.epoch, at(5)))).toBe("state");
+    expect(kind(() => verifyUnit(stopped, s.unit, coord, E, SHA2, true, at(5)))).toBe("state");
+    expect(kind(() => verifyUnit(stopped, s.unit, operator, null, SHA2, true, at(5)))).toBe("state");
+    expect(kind(() => dropUnit(stopped, s.unit, operator, null, at(5)))).toBe("state");
+    expect(kind(() => renewCoordinator(stopped, coord, E, at(5)))).toBe("state");
+    expect(kind(() => transferCoordinator(stopped, operator, { agent: "c2", incarnation: "c2" }, at(5)))).toBe("state");
+  });
+
+  test("a frozen run still accepts worker writes", () => {
+    const { run, units } = running();
+    const a = assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a", seconds: 900 }, T0);
+    const frozen = freezeIfCoordinatorLost(a.run, at(600));
+    expect(frozen.state).toBe("frozen");
+    const r = startUnit(frozen, a.unit, w1, a.unit.epoch, at(601));
+    expect(submitUnit(frozen, r, w1, a.unit.epoch, "w1/u1", SHA2, at(602)).state).toBe("submitted");
+  });
+});
+
+describe("runs do not mix", () => {
+  test("a coordinator cannot touch units of another run", () => {
+    const { run, units } = running();
+    const other = units.map((u) => ({ ...u, runId: "r2" }));
+    expect(kind(() => assignUnit(run, other, "u1", coord, E, { agent: "w1", incarnation: "x" }, T0))).toBe("invalid");
+    const s = { ...submitted().unit, runId: "r2" };
+    expect(kind(() => verifyUnit(run, s, coord, E, SHA2, true, at(3)))).toBe("invalid");
+    expect(kind(() => dropUnit(run, { ...units[0]!, runId: "r2" }, coord, E, T0))).toBe("invalid");
+    expect(kind(() => moveRun(run, coord, E, "start_integration", T0, other.map((u) => ({ ...u, state: "verified" as const }))))).toBe("invalid");
   });
 });
 
@@ -166,48 +274,71 @@ describe("gates and roles", () => {
   test("gates move only by the operator", () => {
     let run = newRun("r1", task, T0);
     run = claimCoordinator(run, coord, T0, 600);
-    run = moveRun(run, coord, "propose_decomposition", T0);
-    expect(kind(() => moveRun(run, coord, "approve_decomposition", T0))).toBe("forbidden");
-    expect(kind(() => moveRun(run, { role: "worker", name: "w1", incarnation: "x" }, "approve_decomposition", T0))).toBe("forbidden");
-    run = moveRun(run, operator, "approve_decomposition", T0);
+    run = moveRun(run, coord, E, "propose_decomposition", T0);
+    expect(kind(() => moveRun(run, coord, E, "approve_decomposition", T0))).toBe("forbidden");
+    expect(kind(() => moveRun(run, w1, null, "approve_decomposition", T0))).toBe("forbidden");
+    run = moveRun(run, operator, null, "approve_decomposition", T0);
     expect(run.state).toBe("running");
   });
 
-  test("integration waits for every unit to be verified or dropped", () => {
+  test("integration waits for every unit and refuses a missing or empty unit list", () => {
     const { run, units } = running();
-    expect(kind(() => moveRun(run, coord, "start_integration", T0, units))).toBe("state");
+    expect(kind(() => moveRun(run, coord, E, "start_integration", T0, units))).toBe("state");
+    expect(kind(() => moveRun(run, coord, E, "start_integration", T0))).toBe("invalid");
+    expect(kind(() => moveRun(run, coord, E, "start_integration", T0, []))).toBe("invalid");
+    expect(kind(() => moveRun(run, coord, E, "start_integration", T0, units.map((u) => ({ ...u, state: "dropped" as const }))))).toBe("state");
     const done = units.map((u) => ({ ...u, state: "verified" as const }));
-    expect(moveRun(run, coord, "start_integration", T0, done).state).toBe("integrating");
+    expect(moveRun(run, coord, E, "start_integration", T0, done).state).toBe("integrating");
+  });
+
+  test("review waits for every unit to be integrated", () => {
+    const { run, units } = running();
+    const integrating = { ...run, state: "integrating" as const };
+    expect(kind(() => moveRun(integrating, coord, E, "request_review", T0, units.map((u) => ({ ...u, state: "verified" as const }))))).toBe("state");
+    expect(moveRun(integrating, coord, E, "request_review", T0, units.map((u) => ({ ...u, state: "integrated" as const }))).state).toBe("reviewing");
   });
 
   test("a reviewer who worked on the run cannot review it, and only the operator approves", () => {
     let { run } = running();
     run = { ...run, state: "reviewing", agents: [...run.agents, "w1"] };
-    expect(kind(() => moveRun(run, { role: "reviewer", name: "w1", incarnation: "r" }, "review_passed", T0))).toBe("forbidden");
-    run = moveRun(run, { role: "reviewer", name: "rev", incarnation: "r" }, "review_passed", T0);
+    expect(kind(() => moveRun(run, { role: "reviewer", name: "w1", incarnation: "r" }, null, "review_passed", T0))).toBe("forbidden");
+    run = moveRun(run, { role: "reviewer", name: "rev", incarnation: "r" }, null, "review_passed", T0);
     expect(run.state).toBe("awaiting_approval");
-    expect(kind(() => moveRun(run, coord, "approve", T0))).toBe("forbidden");
-    expect(moveRun(run, operator, "approve", T0).state).toBe("approved");
+    expect(kind(() => moveRun(run, coord, E, "approve", T0))).toBe("forbidden");
+    const approved = moveRun(run, operator, null, "approve", T0);
+    expect(approved.state).toBe("approved");
+    expect(approved.coordinator).toBeNull();
   });
 
-  test("submission is a claim: only coordinator verification moves it on", () => {
+  test("submission is a claim: only coordinator verification of that commit moves it on", () => {
+    const { run, unit } = submitted();
+    expect(unit.state).toBe("submitted");
+    expect(kind(() => markIntegrated({ ...run, state: "integrating" }, unit, coord, E, at(3)))).toBe("state");
+    expect(kind(() => verifyUnit(run, unit, w1, E, SHA2, true, at(3)))).toBe("forbidden");
+    expect(kind(() => verifyUnit(run, unit, coord, E, SHA3, true, at(3)))).toBe("stale_epoch");
+    const v = verifyUnit(run, unit, coord, E, SHA2, true, at(3));
+    expect(v.state).toBe("verified");
+    expect(v.verifiedCommit).toBe(SHA2);
+    expect(kind(() => markIntegrated(run, v, coord, E, at(4)))).toBe("state");
+    expect(markIntegrated({ ...run, state: "integrating" }, v, coord, E, at(4)).state).toBe("integrated");
+  });
+
+  test("only a submitted unit can be verified", () => {
     const { run, units } = running();
-    const a = assignUnit(run, units[0]!, coord, { agent: "w1", incarnation: "w1-a" }, T0);
-    const s = submitUnit(startUnit(a.unit, w1, a.unit.lease!.epoch, at(1)), w1, a.unit.lease!.epoch, "w1/u1", SHA2, at(2));
-    expect(s.state).toBe("submitted");
-    expect(kind(() => markIntegrated(a.run, s, coord, at(3)))).toBe("state");
-    expect(kind(() => verifyUnit(a.run, s, w1, true, at(3)))).toBe("forbidden");
-    expect(verifyUnit(a.run, s, coord, true, at(3)).state).toBe("verified");
+    for (const state of ["offered", "leased", "running", "verified", "outcome_unknown"] as const) {
+      expect(kind(() => verifyUnit(run, { ...units[0]!, state, commit: SHA2 }, coord, E, SHA2, true, T0))).toBe("state");
+    }
   });
 
   test("failed verification offers a fix round until the limit, then needs the operator", () => {
     const { run, units } = running();
-    let u: WorkUnit = { ...units[0]!, state: "submitted" };
-    u = verifyUnit(run, u, coord, false, at(1));
+    const sub = (u: WorkUnit): WorkUnit => ({ ...u, state: "submitted", commit: SHA2 });
+    let u = verifyUnit(run, sub(units[0]!), coord, E, SHA2, false, at(1));
     expect(u.state).toBe("offered");
     expect(u.fixRounds).toBe(1);
-    u = verifyUnit(run, { ...u, state: "submitted" }, coord, false, at(2));
-    expect(kind(() => verifyUnit(run, { ...u, state: "submitted" }, coord, false, at(3)))).toBe("budget");
+    u = verifyUnit(run, sub(u), coord, E, SHA2, false, at(2));
+    expect(kind(() => verifyUnit(run, sub(u), coord, E, SHA2, false, at(3)))).toBe("budget");
+    expect(verifyUnit(run, sub(u), operator, null, SHA2, false, at(3)).fixRounds).toBe(3);
   });
 });
 
@@ -215,16 +346,30 @@ describe("budget", () => {
   test("the coordinator cannot add a sixth agent; the operator can", () => {
     const { run, units } = running();
     const full = { ...run, agents: ["coord", "a", "b", "c", "d"] };
-    expect(kind(() => assignUnit(full, units[0]!, coord, { agent: "e", incarnation: "e" }, T0))).toBe("budget");
-    expect(assignUnit(full, units[0]!, coord, { agent: "a", incarnation: "a2" }, T0).unit.state).toBe("leased");
-    expect(assignUnit(full, units[0]!, operator, { agent: "e", incarnation: "e" }, T0).unit.state).toBe("leased");
+    expect(kind(() => assignUnit(full, units, "u1", coord, E, { agent: "e", incarnation: "e" }, T0))).toBe("budget");
+    expect(assignUnit(full, units, "u1", coord, E, { agent: "a", incarnation: "a2" }, T0).unit.state).toBe("leased");
+    expect(assignUnit(full, units, "u1", operator, null, { agent: "e", incarnation: "e" }, T0).unit.state).toBe("leased");
   });
 
   test("spend and wall time stop coordinator assignment", () => {
     const { run, units } = running();
-    expect(kind(() => assignUnit({ ...run, spentUsd: 1000 }, units[0]!, coord, { agent: "w1", incarnation: "x" }, T0))).toBe("budget");
+    expect(kind(() => assignUnit({ ...run, spentUsd: 1000 }, units, "u1", coord, E, { agent: "w1", incarnation: "x" }, T0))).toBe("budget");
     const old = { ...run, startedAt: new Date(T0.getTime() - 48 * 3600_000).toISOString(), coordinator: { ...run.coordinator!, expiresAt: at(10_000).toISOString() } };
-    expect(kind(() => assignUnit(old, units[0]!, coord, { agent: "w1", incarnation: "x" }, T0))).toBe("budget");
+    expect(kind(() => assignUnit(old, units, "u1", coord, E, { agent: "w1", incarnation: "x" }, T0))).toBe("budget");
+  });
+
+  test("spend past the limit is recorded and flags the run; workers cannot record spend", () => {
+    const { run, units } = running();
+    expect(kind(() => recordSpend(run, w1, null, 10, T0))).toBe("forbidden");
+    expect(kind(() => recordSpend(run, coord, E, -1, T0))).toBe("invalid");
+    expect(kind(() => recordSpend(run, coord, E, Number.NaN, T0))).toBe("invalid");
+    const a = recordSpend(run, coord, E, 999.5, T0);
+    expect(a.overBudget).toBe(false);
+    const b = recordSpend(a, coord, E, 1, T0);
+    expect(b.spentUsd).toBe(1000.5);
+    expect(b.overBudget).toBe(true);
+    expect(kind(() => assignUnit(b, units, "u1", coord, E, { agent: "w1", incarnation: "x" }, T0))).toBe("budget");
+    expect(assignUnit(b, units, "u1", operator, null, { agent: "w1", incarnation: "x" }, T0).unit.state).toBe("leased");
   });
 
   test("limits above the owner ceiling are refused", () => {
@@ -241,6 +386,10 @@ describe("decomposition plan", () => {
     expect(kind(() => validateUnitPlan("r", [{ ...base, id: "a", ownedPaths: ["src"] }, { ...base, id: "b", ownedPaths: ["src/x.ts"] }]))).toBe("invalid");
     expect(kind(() => validateUnitPlan("r", [{ ...base, id: "a", ownedPaths: ["src/x.ts"] }, { ...base, id: "b", ownedPaths: ["src/"] }]))).toBe("invalid");
     expect(kind(() => validateUnitPlan("r", [{ ...base, id: "a", ownedPaths: ["src/x"] }, { ...base, id: "b", ownedPaths: ["src/xy"] }]))).toBe("ok");
+  });
+  test("absolute and parent paths are refused", () => {
+    expect(kind(() => validateUnitPlan("r", [{ ...base, id: "a", ownedPaths: ["/etc"] }]))).toBe("invalid");
+    expect(kind(() => validateUnitPlan("r", [{ ...base, id: "a", ownedPaths: ["src/../x"] }]))).toBe("invalid");
   });
   test("cycles, unknown dependencies and duplicates are refused", () => {
     expect(kind(() => validateUnitPlan("r", [{ ...base, id: "a", ownedPaths: ["a"], dependsOn: ["b"] }, { ...base, id: "b", ownedPaths: ["b"], dependsOn: ["a"] }]))).toBe("invalid");

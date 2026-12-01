@@ -26,7 +26,7 @@ export type UnitState =
   | "leased" // a worker holds a lease; reserved, not started
   | "running"
   | "submitted" // worker pushed a branch; a claim of completion, not acceptance
-  | "verified" // coordinator reran the unit's verification
+  | "verified" // coordinator reran the unit's verification on the submitted commit
   | "integrated"
   | "outcome_unknown" // lease expired or holder lost; waits for coordinator or operator
   | "dropped";
@@ -44,6 +44,8 @@ export type WorkUnit = {
   epoch: number;
   branch: string | null;
   commit: string | null;
+  // Commit the passing verification ran on. Integration takes exactly this commit.
+  verifiedCommit: string | null;
   fixRounds: number;
 };
 
@@ -53,10 +55,14 @@ export type SwarmRun = {
   id: string;
   task: Task;
   state: RunState;
+  // State the run was in when its coordinator was lost; a transfer resumes exactly there, so no gate is skipped.
+  frozenFrom: RunState | null;
   coordinator: Lease | null;
   coordinatorEpoch: number;
   startedAt: string;
   spentUsd: number;
+  // Set when recorded spend passes the limit. The coordinator then cannot assign; only the operator decides.
+  overBudget: boolean;
   // Distinct agent names that ever held a lease in this run, coordinator included.
   agents: string[];
 };
@@ -70,6 +76,7 @@ export class SwarmError extends Error {
 
 export const MAX_LEASE_SECONDS = 15 * 60;
 export const DEFAULT_LEASE_SECONDS = 120;
+const CLOSED: RunState[] = ["approved", "stopped"];
 
 export function validateLimits(value: Partial<RunLimits> | undefined, ceiling: RunLimits = DEFAULT_RUN_LIMITS): RunLimits {
   const out = { ...ceiling, ...(value ?? {}) };
@@ -85,6 +92,19 @@ export function validateLimits(value: Partial<RunLimits> | undefined, ceiling: R
 const iso = (d: Date) => d.toISOString();
 export const leaseLive = (lease: Lease | null, now: Date): boolean => lease !== null && now.getTime() < Date.parse(lease.expiresAt);
 
+function leaseSeconds(seconds: number): number {
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_LEASE_SECONDS) throw new SwarmError("invalid", `lease seconds must be 1 to ${MAX_LEASE_SECONDS}`);
+  return seconds;
+}
+const until = (now: Date, seconds: number) => iso(new Date(now.getTime() + leaseSeconds(seconds) * 1000));
+
+function requireOpen(run: SwarmRun): void {
+  if (CLOSED.includes(run.state)) throw new SwarmError("state", `run ${run.id} is ${run.state}`);
+}
+function requireSameRun(run: SwarmRun, unit: WorkUnit): void {
+  if (unit.runId !== run.id) throw new SwarmError("invalid", `unit ${unit.id} belongs to run ${unit.runId}, not ${run.id}`);
+}
+
 // Every write about a unit carries the epoch of the lease it acts under. Lower or higher epochs are refused,
 // and so is a write from a holder whose lease has run out.
 export function fence(unit: WorkUnit, actor: Actor, epoch: number, now: Date): Lease {
@@ -96,10 +116,13 @@ export function fence(unit: WorkUnit, actor: Actor, epoch: number, now: Date): L
   return lease;
 }
 
-function requireCoordinator(run: SwarmRun, actor: Actor, now: Date): void {
+// The operator acts without a lease. A coordinator acts only under its current, live lease and epoch.
+// Role names are trusted here; binding roles to keys is the job of the layer that authenticates callers.
+export function requireCoordinator(run: SwarmRun, actor: Actor, epoch: number | null, now: Date): void {
   if (actor.role === "operator") return;
   const c = run.coordinator;
   if (actor.role !== "coordinator" || !c || c.holder !== actor.name || c.incarnation !== actor.incarnation) throw new SwarmError("forbidden", `${actor.name} is not the coordinator of run ${run.id}`);
+  if (epoch !== c.epoch) throw new SwarmError("stale_epoch", `run ${run.id}: epoch ${epoch} does not match coordinator epoch ${c.epoch}`);
   if (!leaseLive(c, now)) throw new SwarmError("lease_expired", `coordinator lease of run ${run.id} expired at ${c.expiresAt}`);
 }
 
@@ -107,7 +130,7 @@ function requireCoordinator(run: SwarmRun, actor: Actor, now: Date): void {
 export function budgetProblem(run: SwarmRun, agent: string, now: Date): string | null {
   const l = run.task.limits;
   if (!run.agents.includes(agent) && run.agents.length >= l.maxAgents) return `run ${run.id} already has ${run.agents.length} of ${l.maxAgents} agents`;
-  if (run.spentUsd >= l.maxSpendUsd) return `run ${run.id} spent ${run.spentUsd} of ${l.maxSpendUsd} USD`;
+  if (run.overBudget || run.spentUsd >= l.maxSpendUsd) return `run ${run.id} spent ${run.spentUsd} of ${l.maxSpendUsd} USD`;
   if (now.getTime() - Date.parse(run.startedAt) >= l.maxWallHours * 3600_000) return `run ${run.id} passed its ${l.maxWallHours} hour wall time`;
   return null;
 }
@@ -115,44 +138,55 @@ export function budgetProblem(run: SwarmRun, agent: string, now: Date): string |
 export type AssignInput = { agent: string; incarnation: string; seconds?: number };
 
 // Grants a new lease on an offered or outcome_unknown unit. The epoch always rises past every earlier lease.
-export function assignUnit(run: SwarmRun, unit: WorkUnit, actor: Actor, input: AssignInput, now: Date): { run: SwarmRun; unit: WorkUnit } {
-  requireCoordinator(run, actor, now);
+// `units` is the whole run, so dependencies can be checked.
+export function assignUnit(run: SwarmRun, units: WorkUnit[], unitId: string, actor: Actor, coordEpoch: number | null, input: AssignInput, now: Date): { run: SwarmRun; unit: WorkUnit } {
+  requireCoordinator(run, actor, coordEpoch, now);
   if (run.state !== "running") throw new SwarmError("state", `run ${run.id} is ${run.state}, not running`);
+  const unit = units.find((u) => u.id === unitId);
+  if (!unit) throw new SwarmError("invalid", `unit ${unitId} not found`);
+  requireSameRun(run, unit);
   if (unit.state !== "offered" && unit.state !== "outcome_unknown") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}`);
+  const done = new Set(units.filter((u) => u.runId === run.id && (u.state === "verified" || u.state === "integrated")).map((u) => u.id));
+  const waiting = unit.dependsOn.filter((d) => !done.has(d));
+  if (waiting.length) throw new SwarmError("state", `unit ${unit.id} waits for ${waiting.join(", ")}`);
   // Reassigning an unknown outcome is a decision about possibly finished work: only the operator or a live coordinator, never the system.
   const problem = budgetProblem(run, input.agent, now);
   if (problem && actor.role !== "operator") throw new SwarmError("budget", `${problem}; the operator must assign`);
-  const seconds = input.seconds ?? DEFAULT_LEASE_SECONDS;
-  if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_LEASE_SECONDS) throw new SwarmError("invalid", `lease seconds must be 1 to ${MAX_LEASE_SECONDS}`);
   const epoch = unit.epoch + 1;
-  const lease: Lease = { holder: input.agent, incarnation: input.incarnation, epoch, expiresAt: iso(new Date(now.getTime() + seconds * 1000)) };
+  const lease: Lease = { holder: input.agent, incarnation: input.incarnation, epoch, expiresAt: until(now, input.seconds ?? DEFAULT_LEASE_SECONDS) };
   const agents = run.agents.includes(input.agent) ? run.agents : [...run.agents, input.agent];
   return { run: { ...run, agents }, unit: { ...unit, state: "leased", lease, epoch } };
 }
 
-export function startUnit(unit: WorkUnit, actor: Actor, epoch: number, now: Date): WorkUnit {
+// Worker writes. They continue while the run is frozen (section 5.5), but stop once it is approved or stopped.
+export function startUnit(run: SwarmRun, unit: WorkUnit, actor: Actor, epoch: number, now: Date): WorkUnit {
+  requireOpen(run);
+  requireSameRun(run, unit);
   fence(unit, actor, epoch, now);
   if (unit.state !== "leased") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}, not leased`);
   return { ...unit, state: "running" };
 }
 
-export function renewLease(unit: WorkUnit, actor: Actor, epoch: number, now: Date, seconds = DEFAULT_LEASE_SECONDS): WorkUnit {
+export function renewLease(run: SwarmRun, unit: WorkUnit, actor: Actor, epoch: number, now: Date, seconds = DEFAULT_LEASE_SECONDS): WorkUnit {
+  requireOpen(run);
+  requireSameRun(run, unit);
   const lease = fence(unit, actor, epoch, now);
   if (unit.state !== "leased" && unit.state !== "running") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}`);
-  if (!Number.isInteger(seconds) || seconds < 1 || seconds > MAX_LEASE_SECONDS) throw new SwarmError("invalid", `lease seconds must be 1 to ${MAX_LEASE_SECONDS}`);
-  return { ...unit, lease: { ...lease, expiresAt: iso(new Date(now.getTime() + seconds * 1000)) } };
+  return { ...unit, lease: { ...lease, expiresAt: until(now, seconds) } };
 }
 
 const COMMIT = /^[0-9a-f]{40}$/;
 const BRANCH = /^[A-Za-z0-9._/-]{1,200}$/;
 
-export function submitUnit(unit: WorkUnit, actor: Actor, epoch: number, branch: string, commit: string, now: Date): WorkUnit {
+export function submitUnit(run: SwarmRun, unit: WorkUnit, actor: Actor, epoch: number, branch: string, commit: string, now: Date): WorkUnit {
+  requireOpen(run);
+  requireSameRun(run, unit);
   fence(unit, actor, epoch, now);
   if (unit.state !== "running") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}, not running`);
-  if (!BRANCH.test(branch) || branch.includes("..")) throw new SwarmError("invalid", "branch name is not valid");
+  if (!BRANCH.test(branch) || branch.includes("..") || branch.startsWith("/") || branch.startsWith("-")) throw new SwarmError("invalid", "branch name is not valid");
   if (!COMMIT.test(commit)) throw new SwarmError("invalid", "commit must be a full 40-character hex id");
   // The lease ends with the submission; the holder makes no further writes about this unit.
-  return { ...unit, state: "submitted", branch, commit, lease: null };
+  return { ...unit, state: "submitted", branch, commit, verifiedCommit: null, lease: null };
 }
 
 // Lease expiry sweep. A unit whose holder stopped renewing becomes outcome_unknown, never offered:
@@ -161,24 +195,34 @@ export function expireLeases(units: WorkUnit[], now: Date): WorkUnit[] {
   return units.map((u) => ((u.state === "leased" || u.state === "running") && u.lease && !leaseLive(u.lease, now) ? { ...u, state: "outcome_unknown" as const, lease: null } : u));
 }
 
-export function verifyUnit(run: SwarmRun, unit: WorkUnit, actor: Actor, passed: boolean, now: Date): WorkUnit {
-  requireCoordinator(run, actor, now);
+// The result names the commit it ran on, so a verdict cannot land on a later resubmission.
+export function verifyUnit(run: SwarmRun, unit: WorkUnit, actor: Actor, coordEpoch: number | null, commit: string, passed: boolean, now: Date): WorkUnit {
+  requireOpen(run);
+  requireCoordinator(run, actor, coordEpoch, now);
+  requireSameRun(run, unit);
   if (unit.state !== "submitted") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}, not submitted`);
-  if (passed) return { ...unit, state: "verified" };
-  if (unit.fixRounds >= run.task.limits.maxFixRounds) throw new SwarmError("budget", `unit ${unit.id} used all ${run.task.limits.maxFixRounds} fix rounds; the operator must decide`);
+  if (commit !== unit.commit) throw new SwarmError("stale_epoch", `unit ${unit.id}: verification ran on ${commit}, the submission is ${unit.commit}`);
+  if (passed) return { ...unit, state: "verified", verifiedCommit: commit };
+  // Past the fix-round limit only the operator may send the unit back; the coordinator must drop it or ask.
+  if (unit.fixRounds >= run.task.limits.maxFixRounds && actor.role !== "operator") throw new SwarmError("budget", `unit ${unit.id} used all ${run.task.limits.maxFixRounds} fix rounds; the operator must decide`);
   // A failed verification sends the unit back to be offered as a fix round; it is an explicit decision, not a retry.
   return { ...unit, state: "offered", fixRounds: unit.fixRounds + 1 };
 }
 
-export function dropUnit(run: SwarmRun, unit: WorkUnit, actor: Actor, now: Date): WorkUnit {
-  requireCoordinator(run, actor, now);
+export function dropUnit(run: SwarmRun, unit: WorkUnit, actor: Actor, coordEpoch: number | null, now: Date): WorkUnit {
+  requireOpen(run);
+  requireCoordinator(run, actor, coordEpoch, now);
+  requireSameRun(run, unit);
   if (unit.state === "integrated" || unit.state === "dropped") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}`);
   if (unit.lease && leaseLive(unit.lease, now)) throw new SwarmError("state", `unit ${unit.id} is still leased to ${unit.lease.holder}`);
   return { ...unit, state: "dropped", lease: null };
 }
 
-export function markIntegrated(run: SwarmRun, unit: WorkUnit, actor: Actor, now: Date): WorkUnit {
-  requireCoordinator(run, actor, now);
+export function markIntegrated(run: SwarmRun, unit: WorkUnit, actor: Actor, coordEpoch: number | null, now: Date): WorkUnit {
+  requireOpen(run);
+  requireCoordinator(run, actor, coordEpoch, now);
+  requireSameRun(run, unit);
+  if (run.state !== "integrating") throw new SwarmError("state", `run ${run.id} is ${run.state}, not integrating`);
   if (unit.state !== "verified") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}, not verified`);
   return { ...unit, state: "integrated" };
 }
@@ -187,49 +231,53 @@ export function markIntegrated(run: SwarmRun, unit: WorkUnit, actor: Actor, now:
 
 export function claimCoordinator(run: SwarmRun, actor: Actor, now: Date, seconds = DEFAULT_LEASE_SECONDS): SwarmRun {
   if (actor.role !== "coordinator") throw new SwarmError("forbidden", "only a coordinator agent may claim a run");
+  requireOpen(run);
   if (run.coordinator !== null || run.coordinatorEpoch !== 0) throw new SwarmError("state", `run ${run.id} already had a coordinator; only the operator may transfer it`);
   const problem = budgetProblem(run, actor.name, now);
   if (problem) throw new SwarmError("budget", problem);
   const epoch = 1;
   return {
     ...run,
-    coordinator: { holder: actor.name, incarnation: actor.incarnation, epoch, expiresAt: iso(new Date(now.getTime() + seconds * 1000)) },
+    coordinator: { holder: actor.name, incarnation: actor.incarnation, epoch, expiresAt: until(now, seconds) },
     coordinatorEpoch: epoch,
     agents: run.agents.includes(actor.name) ? run.agents : [...run.agents, actor.name],
   };
 }
 
 export function renewCoordinator(run: SwarmRun, actor: Actor, epoch: number, now: Date, seconds = DEFAULT_LEASE_SECONDS): SwarmRun {
+  requireOpen(run);
   const c = run.coordinator;
   if (!c) throw new SwarmError("state", `run ${run.id} has no coordinator`);
   if (epoch !== c.epoch) throw new SwarmError("stale_epoch", `run ${run.id}: epoch ${epoch} does not match coordinator epoch ${c.epoch}`);
   if (actor.name !== c.holder || actor.incarnation !== c.incarnation) throw new SwarmError("forbidden", `${actor.name} is not the coordinator`);
   if (!leaseLive(c, now)) throw new SwarmError("lease_expired", `coordinator lease expired at ${c.expiresAt}`);
-  return { ...run, coordinator: { ...c, expiresAt: iso(new Date(now.getTime() + seconds * 1000)) } };
+  return { ...run, coordinator: { ...c, expiresAt: until(now, seconds) } };
 }
 
 // A run whose coordinator lease ran out is frozen until the operator transfers it (owner answer 5).
 export function freezeIfCoordinatorLost(run: SwarmRun, now: Date): SwarmRun {
-  if (run.coordinator && !leaseLive(run.coordinator, now) && run.state !== "approved" && run.state !== "stopped" && run.state !== "frozen") {
-    return { ...run, state: "frozen", coordinator: null };
+  if (run.coordinator && !leaseLive(run.coordinator, now) && !CLOSED.includes(run.state) && run.state !== "frozen") {
+    return { ...run, state: "frozen", frozenFrom: run.state, coordinator: null };
   }
   return run;
 }
 
 export function transferCoordinator(run: SwarmRun, actor: Actor, to: { agent: string; incarnation: string }, now: Date, seconds = DEFAULT_LEASE_SECONDS): SwarmRun {
   if (actor.role !== "operator") throw new SwarmError("forbidden", "only the operator may transfer a coordinator lease");
-  if (run.state === "approved" || run.state === "stopped") throw new SwarmError("state", `run ${run.id} is ${run.state}`);
+  requireOpen(run);
   const epoch = run.coordinatorEpoch + 1;
+  const resumed = run.state === "frozen" ? run.frozenFrom ?? "running" : run.state;
   return {
     ...run,
-    state: run.state === "frozen" ? "running" : run.state,
-    coordinator: { holder: to.agent, incarnation: to.incarnation, epoch, expiresAt: iso(new Date(now.getTime() + seconds * 1000)) },
+    state: resumed,
+    frozenFrom: null,
+    coordinator: { holder: to.agent, incarnation: to.incarnation, epoch, expiresAt: until(now, seconds) },
     coordinatorEpoch: epoch,
     agents: run.agents.includes(to.agent) ? run.agents : [...run.agents, to.agent],
   };
 }
 
-const RUN_MOVES: Record<string, { from: RunState[]; to: RunState; by: ActorRole[] }> = {
+const RUN_MOVES = {
   propose_decomposition: { from: ["decomposing"], to: "awaiting_decomposition_gate", by: ["coordinator"] },
   approve_decomposition: { from: ["awaiting_decomposition_gate"], to: "running", by: ["operator"] },
   reject_decomposition: { from: ["awaiting_decomposition_gate"], to: "decomposing", by: ["operator"] },
@@ -240,31 +288,45 @@ const RUN_MOVES: Record<string, { from: RunState[]; to: RunState; by: ActorRole[
   approve: { from: ["awaiting_approval"], to: "approved", by: ["operator"] },
   reject: { from: ["awaiting_approval"], to: "integrating", by: ["operator"] },
   stop: { from: ["decomposing", "awaiting_decomposition_gate", "running", "frozen", "integrating", "reviewing", "awaiting_approval"], to: "stopped", by: ["operator"] },
-};
+} satisfies Record<string, { from: RunState[]; to: RunState; by: ActorRole[] }>;
 export type RunMove = keyof typeof RUN_MOVES;
+export const RUN_MOVE_NAMES = Object.keys(RUN_MOVES) as RunMove[];
 
 // Gates (decomposition, approval) are operator moves. An agent never approves, and a frozen run moves only by operator transfer or stop.
-export function moveRun(run: SwarmRun, actor: Actor, move: RunMove, now: Date, units: WorkUnit[] = []): SwarmRun {
-  const rule = RUN_MOVES[move];
+// `units` is required for start_integration and request_review: both need the whole run's units.
+export function moveRun(run: SwarmRun, actor: Actor, coordEpoch: number | null, move: RunMove, now: Date, units?: WorkUnit[]): SwarmRun {
+  const rule: { from: readonly RunState[]; to: RunState; by: readonly ActorRole[] } | undefined = RUN_MOVES[move];
   if (!rule) throw new SwarmError("invalid", `unknown move ${String(move)}`);
   if (!rule.by.includes(actor.role)) throw new SwarmError("forbidden", `${actor.role} may not ${move}`);
   if (!rule.from.includes(run.state)) throw new SwarmError("state", `run ${run.id} is ${run.state}; ${move} needs ${rule.from.join(" or ")}`);
-  if (actor.role === "coordinator") requireCoordinator(run, actor, now);
+  if (actor.role === "coordinator") requireCoordinator(run, actor, coordEpoch, now);
   if (actor.role === "reviewer" && run.agents.includes(actor.name)) throw new SwarmError("forbidden", `${actor.name} worked on run ${run.id} and may not review it`);
-  if (move === "start_integration") {
-    const open = units.filter((u) => u.runId === run.id && u.state !== "verified" && u.state !== "integrated" && u.state !== "dropped");
-    if (open.length) throw new SwarmError("state", `units not verified: ${open.map((u) => `${u.id}=${u.state}`).join(", ")}`);
+  if (move === "start_integration" || move === "request_review") {
+    if (!units || units.length === 0) throw new SwarmError("invalid", `${move} needs the run's units`);
+    const foreign = units.filter((u) => u.runId !== run.id);
+    if (foreign.length) throw new SwarmError("invalid", `units from another run: ${foreign.map((u) => u.id).join(", ")}`);
+    const ok = move === "start_integration" ? ["verified", "integrated", "dropped"] : ["integrated", "dropped"];
+    const open = units.filter((u) => !ok.includes(u.state));
+    if (open.length) throw new SwarmError("state", `units not ready for ${move}: ${open.map((u) => `${u.id}=${u.state}`).join(", ")}`);
+    if (!units.some((u) => u.state !== "dropped")) throw new SwarmError("state", `run ${run.id} has no work left; stop it instead`);
   }
-  return { ...run, state: rule.to };
+  const next: SwarmRun = { ...run, state: rule.to };
+  // A closed run keeps no coordinator lease, so nothing can renew or act on it afterwards.
+  return CLOSED.includes(rule.to) ? { ...next, coordinator: null, frozenFrom: null } : next;
 }
 
-export function recordSpend(run: SwarmRun, usd: number): SwarmRun {
+// Spend is reported by the operator or the live coordinator. Passing the limit is recorded, not refused:
+// the money is already spent, and the flag hands every further assignment to the operator.
+export function recordSpend(run: SwarmRun, actor: Actor, coordEpoch: number | null, usd: number, now: Date): SwarmRun {
+  requireCoordinator(run, actor, coordEpoch, now);
   if (!Number.isFinite(usd) || usd < 0) throw new SwarmError("invalid", "spend must be a non-negative number");
-  return { ...run, spentUsd: run.spentUsd + usd };
+  const spentUsd = Math.round((run.spentUsd + usd) * 100) / 100;
+  return { ...run, spentUsd, overBudget: run.overBudget || spentUsd > run.task.limits.maxSpendUsd };
 }
 
 const ID = /^[A-Za-z0-9._-]{1,80}$/;
-export function validateUnitPlan(runId: string, plan: Array<Pick<WorkUnit, "id" | "title" | "ownedPaths" | "dependsOn" | "verify">>): WorkUnit[] {
+export type UnitPlanItem = Pick<WorkUnit, "id" | "title" | "ownedPaths" | "dependsOn" | "verify">;
+export function validateUnitPlan(runId: string, plan: UnitPlanItem[]): WorkUnit[] {
   if (plan.length === 0) throw new SwarmError("invalid", "a decomposition needs at least one unit");
   const ids = new Set<string>();
   for (const u of plan) {
@@ -272,6 +334,9 @@ export function validateUnitPlan(runId: string, plan: Array<Pick<WorkUnit, "id" 
     if (ids.has(u.id)) throw new SwarmError("invalid", `duplicate unit id ${u.id}`);
     ids.add(u.id);
     if (!u.ownedPaths.length) throw new SwarmError("invalid", `unit ${u.id} owns no paths`);
+    for (const p of u.ownedPaths) {
+      if (!p || p.startsWith("/") || p.split("/").includes("..")) throw new SwarmError("invalid", `unit ${u.id} owns an invalid path ${JSON.stringify(p)}`);
+    }
     if (!u.verify.trim()) throw new SwarmError("invalid", `unit ${u.id} has no verification command`);
   }
   // Owned paths may not overlap: one writer per file keeps integration a merge, not a negotiation.
@@ -297,7 +362,7 @@ export function validateUnitPlan(runId: string, plan: Array<Pick<WorkUnit, "id" 
     seen.set(id, 2);
   };
   for (const u of plan) visit(u.id);
-  return plan.map((u) => ({ ...u, runId, state: "offered", lease: null, epoch: 0, branch: null, commit: null, fixRounds: 0 }));
+  return plan.map((u) => ({ id: u.id, title: u.title, ownedPaths: [...u.ownedPaths], dependsOn: [...u.dependsOn], verify: u.verify, runId, state: "offered", lease: null, epoch: 0, branch: null, commit: null, verifiedCommit: null, fixRounds: 0 }));
 }
 
 // Units whose dependencies are all integrated or verified may be offered to workers.
@@ -316,5 +381,5 @@ export function newRun(id: string, task: Task, now: Date): SwarmRun {
   if (!ID.test(id)) throw new SwarmError("invalid", "run id is not valid");
   if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(task.repository)) throw new SwarmError("invalid", "repository must be a https://github.com/<owner>/<repo> URL");
   if (!COMMIT.test(task.baseCommit)) throw new SwarmError("invalid", "base commit must be a full 40-character hex id");
-  return { id, task: { ...task, limits: validateLimits(task.limits) }, state: "decomposing", coordinator: null, coordinatorEpoch: 0, startedAt: iso(now), spentUsd: 0, agents: [] };
+  return { id, task: { ...task, limits: validateLimits(task.limits) }, state: "decomposing", frozenFrom: null, coordinator: null, coordinatorEpoch: 0, startedAt: iso(now), spentUsd: 0, overBudget: false, agents: [] };
 }
