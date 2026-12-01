@@ -208,6 +208,18 @@ describe("swarm use cases over SQLite", () => {
     expect(ev.filter((e) => e.kind === "dropped").map((e) => e.unitId)).toEqual(["u1"]);
   });
 
+  test("a gate answer bound to a state the run left is refused and changes nothing", () => {
+    const s = setup();
+    const coord = s.agent("coordinator", "coord");
+    s.uc.createRun(op, { runId: "r1", task, coordinator: "coord" });
+    s.uc.claimCoordinator(coord, "r1", 600);
+    expect(kind(() => s.uc.answerGate(op, "r1", "approve_decomposition", "awaiting_decomposition_gate"))).toBe("state");
+    s.uc.proposeDecomposition(coord, "r1", 1, [{ id: "u1", title: "a", ownedPaths: ["a"], dependsOn: [], verify: "t" }]);
+    expect(kind(() => s.uc.answerGate(op, "r1", "stop", "decomposing"))).toBe("state");
+    expect(s.uc.inspect("r1").run.state).toBe("awaiting_decomposition_gate");
+    expect(s.uc.answerGate(op, "r1", "approve_decomposition", "awaiting_decomposition_gate").run.state).toBe("running");
+  });
+
   test("the sweep reaches every open run, not only the first page", () => {
     const s = setup();
     const coord = s.agent("coordinator", "coord");

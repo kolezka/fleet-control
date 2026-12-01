@@ -12,7 +12,8 @@ import { requestUseCases } from "./application/requests.ts";
 import { sessionReader } from "./application/sessions.ts";
 import { handleMcp, type ControlDeps } from "./mcp.ts";
 import { RequestError } from "./domain/requests.ts";
-import { RoleError } from "./domain/roles.ts";
+import { RoleError, requirePermission } from "./domain/roles.ts";
+import { SwarmError } from "./domain/swarm.ts";
 import { AgentError } from "./domain/agents.ts";
 import { agentUseCases, type AgentDeps } from "./application/agents.ts";
 import type { LeaseUseCases } from "./application/leases.ts";
@@ -105,6 +106,14 @@ function adminError(e: unknown): Response {
   return Response.json({ error: { kind: "unavailable", message } }, { status: 503 });
 }
 const forbidden = () => Response.json({ error: { kind: "forbidden", message: "cross-origin request" } }, { status: 403 });
+const swarmStatus: Record<SwarmError["kind"], number> = { invalid: 400, stale_epoch: 409, lease_expired: 409, forbidden: 403, budget: 409, state: 409 };
+function swarmError(e: unknown): Response {
+  if (e instanceof SwarmError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: e.kind === "invalid" && / not found$/.test(e.message) ? 404 : swarmStatus[e.kind] });
+  return commandError(e);
+}
+const noSwarm = () => Response.json({ error: { kind: "unavailable", message: "swarm runs not configured" } }, { status: 503 });
+// Gate moves a person may answer from the page. Coordinator and reviewer moves are not offered here.
+const GATE_MOVES = new Set(["approve_decomposition", "reject_decomposition", "approve", "reject", "stop"]);
 const noControl = () => Response.json({ error: { kind: "unavailable", message: "command queue not configured" } }, { status: 503 });
 
 // Writes from a browser must come from a page this service served. MCP clients send no Origin.
@@ -121,7 +130,7 @@ function sameOrigin(req: Request): boolean {
   return origin !== null && origin === new URL(req.url).origin;
 }
 
-type Routes = "/api/hosts" | "/" | "/login" | "/api/login" | "/logout" | "/api/whoami" | "/api/sessions" | "/api/sessions/:name/screen" | "/api/sessions/:name/terminal" | "/api/terminal" | "/api/commands" | "/api/commands/:id" | "/api/requests" | "/api/requests/:id/resolve" | "/api/agents" | "/api/agents/:name/stop" | "/api/sessions/:name/lease" | "/api/leases" | "/api/fleet/conf" | "/api/fleet/logs" | "/api/sessions/:name/restart" | "/api/fleet/sessions" | "/api/sessions/:name/start" | "/api/tokens" | "/api/tokens/:name/rotate" | "/api/tokens/:name/revoke" | "/api/token/replace" | "/api/token/revoke" | "/api/settings" | "/api/service" | "/api/service/restart" | "/api/service/update" | "/api/watchdog" | "/api/fleet/move" | "/api/files" | "/api/infra" | "/api/infra/renew" | "/api/infra/services/:name/restart" | "/mcp";
+type Routes = "/api/hosts" | "/" | "/login" | "/api/login" | "/logout" | "/api/whoami" | "/api/sessions" | "/api/sessions/:name/screen" | "/api/sessions/:name/terminal" | "/api/terminal" | "/api/commands" | "/api/commands/:id" | "/api/requests" | "/api/requests/:id/resolve" | "/api/swarm/runs" | "/api/swarm/runs/:id" | "/api/swarm/runs/:id/gate" | "/api/agents" | "/api/agents/:name/stop" | "/api/sessions/:name/lease" | "/api/leases" | "/api/fleet/conf" | "/api/fleet/logs" | "/api/sessions/:name/restart" | "/api/fleet/sessions" | "/api/sessions/:name/start" | "/api/tokens" | "/api/tokens/:name/rotate" | "/api/tokens/:name/revoke" | "/api/token/replace" | "/api/token/revoke" | "/api/settings" | "/api/service" | "/api/service/restart" | "/api/service/update" | "/api/watchdog" | "/api/fleet/move" | "/api/files" | "/api/infra" | "/api/infra/renew" | "/api/infra/services/:name/restart" | "/mcp";
 
 export type Peer = { name: string; url: string };
 
@@ -344,6 +353,47 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
       },
       "/api/whoami": { GET: guard((_req, _s, who) => Response.json({ principal: who?.name ?? null, role: who?.role ?? null, auth: Boolean(auth) })) },
       "/api/sessions": { GET: guard(() => app.sessions()) },
+      // Swarm runs: read for anyone signed in. Incarnation tokens are never part of a run or its events.
+      "/api/swarm/runs": {
+        GET: guard(() => {
+          const swarm = control?.swarm;
+          if (!swarm) return noSwarm();
+          try { return Response.json({ runs: swarm.list(200) }, { headers: { "cache-control": "no-store" } }); } catch (e) { return swarmError(e); }
+        }),
+      },
+      "/api/swarm/runs/:id": {
+        GET: guard((req) => {
+          const swarm = control?.swarm;
+          if (!swarm) return noSwarm();
+          try {
+            const view = swarm.inspect(req.params.id);
+            const events = swarm.events(0, 1000, req.params.id).slice(-50);
+            return Response.json({ ...view, events }, { headers: { "cache-control": "no-store" } });
+          } catch (e) { return swarmError(e); }
+        }),
+      },
+      // A human gate answer from the page: operator only, same origin, bound to the run state the page showed.
+      "/api/swarm/runs/:id/gate": {
+        POST: guard(async (req, _s, who) => {
+          const swarm = control?.swarm;
+          if (!swarm) return noSwarm();
+          if (!originAllowed(req) || req.headers.get("origin") === null) return forbidden();
+          try {
+            requirePermission(who ?? undefined, "answer");
+            const body: unknown = await req.json();
+            if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: { kind: "invalid", message: "body must be an object" } }, { status: 400 });
+            const b = body as Record<string, unknown>;
+            if (typeof b.move !== "string" || !GATE_MOVES.has(b.move)) return Response.json({ error: { kind: "invalid", message: "move must be one of " + [...GATE_MOVES].join(", ") } }, { status: 400 });
+            if (typeof b.expectedState !== "string") return Response.json({ error: { kind: "invalid", message: "expectedState is required" } }, { status: 400 });
+            const note = typeof b.note === "string" ? b.note.slice(0, 4000) : "";
+            const run = swarm.answerGate({ kind: "operator", name: who?.name ?? "web-ui" }, req.params.id, b.move as "approve", b.expectedState, note);
+            return Response.json(run);
+          } catch (e) {
+            if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
+            return swarmError(e);
+          }
+        }),
+      },
       // Managed Claude Code agents: list for anyone signed in, start and stop for an operator.
       "/api/agents": {
         GET: guard(async (_req, _s, who) => {

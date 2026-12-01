@@ -2,7 +2,7 @@
 // Rules live in src/domain/swarm.ts; this store loads, saves and appends events inside one transaction.
 import type { Database } from "bun:sqlite";
 import { randomBytes, createHash } from "node:crypto";
-import { SwarmError, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
+import { NO_RUN, SwarmError, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
 
 export type SwarmEvent = { seq: number; runId: string; unitId: string | null; kind: string; actor: string; detail: string; at: string };
 export type SwarmTx = {
@@ -29,7 +29,7 @@ export class SwarmStore {
   }
 
   // Starts a new incarnation for an agent and fences every older one.
-  // Swarm events are per run; incarnation starts are logged under the pseudo run id "-".
+  // Swarm events are per run; incarnation starts are logged under the pseudo run id NO_RUN.
   startIncarnation(agent: string, by: string): { incarnation: string; token: string } {
     const id = crypto.randomUUID();
     const token = randomBytes(32).toString("base64url");
@@ -37,7 +37,7 @@ export class SwarmStore {
       const fenced = this.db.query<{ id: string }, [string]>("SELECT id FROM swarm_incarnations WHERE agent = ? AND active = 1").all(agent).map((r) => r.id);
       this.db.query("UPDATE swarm_incarnations SET active = 0 WHERE agent = ? AND active = 1").run(agent);
       this.db.query("INSERT INTO swarm_incarnations (id, agent, token_hash, active, created_at) VALUES (?, ?, ?, 1, ?)").run(id, agent, digest(token), this.now().toISOString());
-      this.db.query("INSERT INTO swarm_events (run_id, unit_id, kind, actor, detail, at) VALUES ('-', NULL, 'incarnation_started', ?, ?, ?)").run(by, JSON.stringify({ agent, incarnation: id, fenced }), this.now().toISOString());
+      this.db.query("INSERT INTO swarm_events (run_id, unit_id, kind, actor, detail, at) VALUES (?, NULL, 'incarnation_started', ?, ?, ?)").run(NO_RUN, by, JSON.stringify({ agent, incarnation: id, fenced }), this.now().toISOString());
     }).immediate();
     return { incarnation: id, token };
   }

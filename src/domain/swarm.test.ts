@@ -443,6 +443,20 @@ describe("decomposition plan", () => {
     expect(kind(() => markIntegrated({ ...run, state: "integrating" }, v, coord, E, "abc", at(4)))).toBe("invalid");
     expect(markIntegrated({ ...run, state: "integrating" }, v, coord, E, SHA3, at(4)).mergeCommit).toBe(SHA3);
   });
+  test("the coordinator cannot give work to the named reviewer", () => {
+    const { run, units } = running();
+    expect(kind(() => assignUnit(run, units, "u1", coord, E, { agent: "rev", incarnation: "rev-a" }, T0))).toBe("forbidden");
+    expect(assignUnit(run, units, "u1", coord, E, { agent: "w1", incarnation: "w1-a" }, T0).unit.lease?.holder).toBe("w1");
+  });
+  test("the operator cannot make the named reviewer the coordinator", () => {
+    const { run } = running();
+    expect(kind(() => transferCoordinator(run, operator, { agent: "rev", incarnation: "rev-a" }, T0))).toBe("forbidden");
+    expect(transferCoordinator(run, operator, { agent: "c2", incarnation: "c2-a" }, T0).coordinatorAgent).toBe("c2");
+  });
+  test("no run may take the id reserved for events outside runs", () => {
+    expect(kind(() => newRun("-", task, T0, "coord"))).toBe("invalid");
+    expect(newRun("r-1", task, T0, "coord").id).toBe("r-1");
+  });
   test("run creation checks repository URL and base commit", () => {
     expect(kind(() => newRun("r", { ...task, repository: "git@github.com:x/y" }, T0, "coord"))).toBe("invalid");
     expect(kind(() => newRun("r", { ...task, baseCommit: "abc" }, T0, "coord"))).toBe("invalid");

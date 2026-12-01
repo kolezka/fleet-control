@@ -86,7 +86,7 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
     return u;
   };
 
-  return {
+  const api = {
     // Operator only: an agent identity is started by the human or by the host service on the human's behalf.
     startIncarnation(caller: SwarmCaller, agent: string) {
       const actor = operatorOnly(caller);
@@ -168,12 +168,14 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
       return view(runId);
     },
 
-    move(caller: SwarmCaller, runId: string, move: RunMove, epoch: number | null, note = ""): RunView {
+    move(caller: SwarmCaller, runId: string, move: RunMove, epoch: number | null, note = "", expectedState?: string): RunView {
       if (move === "propose_decomposition") throw new SwarmError("invalid", "use proposeDecomposition");
       store.write((tx) => {
         const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
+        // A gate answer from a page is bound to the state the page showed; a run that moved on refuses it.
+        if (expectedState !== undefined && run.state !== expectedState) throw new SwarmError("state", `run is ${run.state}, not ${expectedState}; reload before answering`);
         const next = moveRun(run, actor, epoch, move, at, units);
         // Rejecting the decomposition drops the proposed units so the coordinator can propose again.
         if (move === "reject_decomposition") {
@@ -194,6 +196,11 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
         });
       });
       return view(runId);
+    },
+
+    // The operator's gate answer from the web page. Same rules as move, plus the expected-state check.
+    answerGate(caller: SwarmCaller & { kind: "operator" }, runId: string, move: "approve_decomposition" | "reject_decomposition" | "approve" | "reject" | "stop", expectedState: string, note = ""): RunView {
+      return api.move(caller, runId, move, null, note, expectedState);
     },
 
     assign(caller: SwarmCaller, runId: string, unitId: string, epoch: number | null, input: AssignInput): RunView {
@@ -315,6 +322,7 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
     list: (limit = 100) => store.runs(limit),
     events: (afterSeq: number, limit: number, runId?: string) => store.eventsAfter(afterSeq, limit, runId),
   };
+  return api;
 }
 
 export type SwarmUseCases = ReturnType<typeof swarmUseCases>;

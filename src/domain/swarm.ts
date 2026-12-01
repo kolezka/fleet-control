@@ -151,6 +151,8 @@ export function assignUnit(run: SwarmRun, units: WorkUnit[], unitId: string, act
   if (!unit) throw new SwarmError("invalid", `unit ${unitId} not found`);
   requireSameRun(run, unit);
   if (unit.state !== "offered" && unit.state !== "outcome_unknown") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}`);
+  // Work would disqualify the named reviewer; the coordinator must not be able to do that silently.
+  if (input.agent === run.reviewer) throw new SwarmError("forbidden", `${input.agent} is the reviewer of run ${run.id} and may not work on it`);
   const done = new Set(units.filter((u) => u.runId === run.id && (u.state === "verified" || u.state === "integrated")).map((u) => u.id));
   const waiting = unit.dependsOn.filter((d) => !done.has(d));
   if (waiting.length) throw new SwarmError("state", `unit ${unit.id} waits for ${waiting.join(", ")}`);
@@ -272,6 +274,7 @@ export function freezeIfCoordinatorLost(run: SwarmRun, now: Date): SwarmRun {
 export function transferCoordinator(run: SwarmRun, actor: Actor, to: { agent: string; incarnation: string }, now: Date, seconds = DEFAULT_LEASE_SECONDS): SwarmRun {
   if (actor.role !== "operator") throw new SwarmError("forbidden", "only the operator may transfer a coordinator lease");
   requireOpen(run);
+  if (to.agent === run.reviewer) throw new SwarmError("forbidden", `${to.agent} is the reviewer of run ${run.id}; name another reviewer first`);
   const epoch = run.coordinatorEpoch + 1;
   const resumed = run.state === "frozen" ? run.frozenFrom ?? "running" : run.state;
   return {
@@ -334,6 +337,8 @@ export function recordSpend(run: SwarmRun, actor: Actor, coordEpoch: number | nu
 }
 
 const ID = /^[A-Za-z0-9._-]{1,80}$/;
+// Run id of events that belong to no run (incarnation starts). No run may take it.
+export const NO_RUN = "-";
 export type UnitPlanItem = Pick<WorkUnit, "id" | "title" | "ownedPaths" | "dependsOn" | "verify">;
 export function validateUnitPlan(runId: string, plan: UnitPlanItem[]): WorkUnit[] {
   if (plan.length === 0) throw new SwarmError("invalid", "a decomposition needs at least one unit");
@@ -402,7 +407,7 @@ export function endLeasesOnClose(run: SwarmRun, units: WorkUnit[]): WorkUnit[] {
 }
 
 export function newRun(id: string, task: Task, now: Date, coordinatorAgent: string, reviewer: string | null = null): SwarmRun {
-  if (!ID.test(id)) throw new SwarmError("invalid", "run id is not valid");
+  if (!ID.test(id) || id === NO_RUN) throw new SwarmError("invalid", "run id is not valid");
   if (!ID.test(coordinatorAgent)) throw new SwarmError("invalid", "coordinator name is not valid");
   if (reviewer !== null && (!ID.test(reviewer) || reviewer === coordinatorAgent)) throw new SwarmError("invalid", "the reviewer must be a valid name other than the coordinator");
   if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(task.repository)) throw new SwarmError("invalid", "repository must be a https://github.com/<owner>/<repo> URL");

@@ -88,7 +88,10 @@ const commands = new Commands(store.db);
 // outcome_unknown; it never reassigns work.
 const swarm = swarmUseCases(new SwarmStore(store.db));
 setInterval(() => {
-  for (const f of swarm.sweepOpen().failed) console.error(`swarm sweep ${f.runId}: ${f.error}`);
+  // A failure of the sweep itself (for example the open-run query) is logged, never thrown out of the timer.
+  try {
+    for (const f of swarm.sweepOpen().failed) console.error(`swarm sweep ${f.runId}: ${f.error}`);
+  } catch (e) { console.error(`swarm sweep: ${e instanceof Error ? e.message : String(e)}`); }
 }, 15_000).unref();
 const unknown = commands.reconcileAfterRestart();
 if (unknown.length) console.warn(`delivery outcome unknown after restart: ${unknown.join(", ")}`);
