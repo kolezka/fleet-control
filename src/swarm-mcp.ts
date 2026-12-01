@@ -91,6 +91,14 @@ export function registerSwarmTools(server: McpServer, swarm: SwarmUseCases, prin
     },
   }, async (a) => attempt(() => swarm.proposeDecomposition(agent("coordinator", a), a.runId, a.epoch, a.units)));
 
+  server.registerTool("swarm_fix_propose", {
+    description: "Coordinator: after a failed review or a rejected result (run integrating, every unit integrated or dropped), propose fix units. Unit ids must be new in the run. The run waits for the operator's plan gate again; fix plans count against the run's fix-round limit.",
+    inputSchema: {
+      runId: id, ...credential, epoch,
+      units: z.array(z.object({ id, title: z.string().min(1).max(200), ownedPaths: z.array(z.string().min(1).max(300)).min(1).max(50), dependsOn: z.array(id).max(20).default([]), verify: z.string().min(1).max(1000) })).min(1).max(20),
+    },
+  }, async (a) => attempt(() => swarm.proposeFix(agent("coordinator", a), a.runId, a.epoch, a.units)));
+
   server.registerTool("swarm_gate_answer", {
     description: "Operator: answer a run gate with the human's real decision: approve_decomposition, reject_decomposition, approve, reject or stop. Only relay an answer the user gave; never answer on their behalf.",
     inputSchema: { runId: id, move: z.enum(["approve_decomposition", "reject_decomposition", "approve", "reject", "stop"]), note: z.string().max(4000).default(""), operatorName: z.string().min(1).max(100).optional() },

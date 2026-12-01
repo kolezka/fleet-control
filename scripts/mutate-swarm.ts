@@ -247,6 +247,24 @@ const targets: Target[] = [
       ["entries accept negative cursor", "after < 0 ||", ""],
     ],
   },
+  {
+    file: "src/domain/swarm.ts",
+    test: "src/application/swarm.test.ts",
+    mutations: [
+      ["fix plan by any role", "if (actor.role !== \"coordinator\") throw new SwarmError(\"forbidden\", \"only the coordinator plans fix work\");", ""],
+      ["fix plan outside integrating", "if (run.state !== \"integrating\") throw new SwarmError(\"state\", `run ${run.id} is ${run.state}; fix work", "if (false) throw new SwarmError(\"state\", `run ${run.id} is ${run.state}; fix work"],
+      ["fix limit ignored", "if (rounds >= run.task.limits.maxFixRounds) throw", "if (false) throw"],
+      ["fix ids reused", "if (clash) throw new SwarmError(\"invalid\", `unit id ${clash.id} is already used", "if (false) throw new SwarmError(\"invalid\", `unit id ${clash.id} is already used"],
+      ["fix reject restarts decomposing", "u.state === \"integrated\") ? \"integrating\" : rule.to", "u.state === \"integrated\") ? rule.to : rule.to"],
+    ],
+  },
+  {
+    file: "src/application/swarm.ts",
+    test: "src/application/swarm.test.ts",
+    mutations: [
+      ["reject drops integrated work", "if (u.state !== \"offered\") continue;", "if (u.state === \"dropped\") continue;"],
+    ],
+  },
 ];
 
 let failures = 0;

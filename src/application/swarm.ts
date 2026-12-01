@@ -29,6 +29,7 @@ import {
   submitUnit,
   transferCoordinator,
   validateUnitPlan,
+  proposeFixUnits,
   verifyUnit,
 } from "../domain/swarm.ts";
 
@@ -173,6 +174,20 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
       return view(runId);
     },
 
+    // Fix work after a failed review or a rejected result: new units, through the operator's plan gate again.
+    proposeFix(caller: SwarmCaller, runId: string, epoch: number, plan: UnitPlanItem[]): RunView {
+      store.write((tx) => {
+        const actor = actorOf(caller);
+        const at = now();
+        const { run, units } = settle(tx, runId, at);
+        const fix = proposeFixUnits(run, units, actor, epoch, plan, at);
+        for (const u of fix.units) tx.insertUnit(u);
+        tx.saveRun(fix.run);
+        tx.event(runId, null, "fix_proposed", who(caller, actor), `round ${fix.run.fixPlans}: ${plan.map((u) => `${u.id}: ${u.ownedPaths.join(",")}`).join("; ")}`);
+      });
+      return view(runId);
+    },
+
     move(caller: SwarmCaller, runId: string, move: RunMove, epoch: number | null, note = "", expected?: { state: string; revision: number }): RunView {
       if (move === "propose_decomposition") throw new SwarmError("invalid", "use proposeDecomposition");
       store.write((tx) => {
@@ -183,10 +198,11 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
         // came back to the same state (rejected, then a new plan or result), refuses it.
         if (expected && (run.state !== expected.state || run.revision !== expected.revision)) throw new SwarmError("state", `run is ${run.state} at revision ${run.revision}, not ${expected.state} at ${expected.revision}; reload before answering`);
         const next = moveRun(run, actor, epoch, move, at, units);
-        // Rejecting the decomposition drops the proposed units so the coordinator can propose again.
+        // Rejecting a plan drops its proposed units so the coordinator can propose again. Integrated work from
+        // earlier rounds stays: only units still offered belong to the plan being rejected.
         if (move === "reject_decomposition") {
           for (const u of units) {
-            if (u.state === "dropped") continue;
+            if (u.state !== "offered") continue;
             tx.saveUnit({ ...u, state: "dropped" });
             tx.event(runId, u.id, "dropped", who(caller, actor), "decomposition rejected");
           }

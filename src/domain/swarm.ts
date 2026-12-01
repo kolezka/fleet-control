@@ -72,6 +72,8 @@ export type SwarmRun = {
   agents: string[];
   // Goes up on every stored change, so a page answer can be bound to exactly the run it showed.
   revision: number;
+  // Fix plans proposed after a failed review or rejected result. Absent in runs stored before fix plans existed.
+  fixPlans?: number;
 };
 
 export type SwarmErrorKind = "invalid" | "not_found" | "stale_epoch" | "lease_expired" | "forbidden" | "budget" | "state";
@@ -324,7 +326,9 @@ export function moveRun(run: SwarmRun, actor: Actor, coordEpoch: number | null, 
     if (open.length) throw new SwarmError("state", `units not ready for ${move}: ${open.map((u) => `${u.id}=${u.state}`).join(", ")}`);
     if (!units.some((u) => u.state !== "dropped")) throw new SwarmError("state", `run ${run.id} has no work left; stop it instead`);
   }
-  const next: SwarmRun = { ...run, state: rule.to };
+  // Rejecting a fix plan returns to integration, where the integrated work still is; only a first plan starts over.
+  const to = move === "reject_decomposition" && units?.some((u) => u.runId === run.id && u.state === "integrated") ? "integrating" : rule.to;
+  const next: SwarmRun = { ...run, state: to };
   // A closed run keeps no coordinator lease, so nothing can renew or act on it afterwards.
   return CLOSED.includes(rule.to) ? { ...next, coordinator: null, frozenFrom: null } : next;
 }
@@ -379,6 +383,26 @@ export function validateUnitPlan(runId: string, plan: UnitPlanItem[]): WorkUnit[
   };
   for (const u of plan) visit(u.id);
   return plan.map((u) => ({ id: u.id, title: u.title, ownedPaths: [...u.ownedPaths], dependsOn: [...u.dependsOn], verify: u.verify, runId, state: "offered", lease: null, epoch: 0, branch: null, commit: null, verifiedCommit: null, mergeCommit: null, fixRounds: 0 }));
+}
+
+// After a failed review or a rejected result the coordinator plans fix work. It goes through the operator's plan
+// gate like the first plan, and counts against the run's fix-round limit. Fix units may touch integrated work,
+// since nobody else is writing it; they may not overlap each other.
+export function proposeFixUnits(run: SwarmRun, units: WorkUnit[], actor: Actor, coordEpoch: number, plan: UnitPlanItem[], now: Date): { run: SwarmRun; units: WorkUnit[] } {
+  requireOpen(run);
+  if (actor.role !== "coordinator") throw new SwarmError("forbidden", "only the coordinator plans fix work");
+  requireCoordinator(run, actor, coordEpoch, now);
+  if (run.state !== "integrating") throw new SwarmError("state", `run ${run.id} is ${run.state}; fix work is planned while integrating`);
+  const own = units.filter((u) => u.runId === run.id);
+  const unfinished = own.filter((u) => u.state !== "integrated" && u.state !== "dropped");
+  if (unfinished.length) throw new SwarmError("state", `units still open: ${unfinished.map((u) => `${u.id}=${u.state}`).join(", ")}`);
+  if (!own.some((u) => u.state === "integrated")) throw new SwarmError("state", `run ${run.id} has nothing integrated to fix`);
+  const rounds = run.fixPlans ?? 0;
+  if (rounds >= run.task.limits.maxFixRounds) throw new SwarmError("budget", `run ${run.id} used all ${run.task.limits.maxFixRounds} fix rounds; the operator must decide`);
+  const taken = new Set(own.map((u) => u.id));
+  const clash = plan.find((u) => taken.has(u.id));
+  if (clash) throw new SwarmError("invalid", `unit id ${clash.id} is already used in run ${run.id}`);
+  return { run: { ...run, state: "awaiting_decomposition_gate", fixPlans: rounds + 1 }, units: validateUnitPlan(run.id, plan) };
 }
 
 // Units whose dependencies are all integrated or verified may be offered to workers.

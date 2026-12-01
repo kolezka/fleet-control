@@ -69,6 +69,49 @@ describe("swarm use cases over SQLite", () => {
     expect(uc.events(0, 100, "r1").map((e) => e.kind)).toContain("approve");
   });
 
+  test("a failed review leads to fix units through the plan gate, and the fix limit holds", () => {
+    const { uc, agent, coord } = runningRun();
+    const w1 = agent("worker", "w1");
+    const w2 = agent("worker", "w2");
+    const rev = agent("reviewer", "rev");
+    const finish = (w: typeof w1, id: string) => {
+      uc.assign(coord, "r1", id, 1, { agent: w.credential.agent, incarnation: w.credential.incarnation });
+      uc.start(w, "r1", id, 1);
+      uc.submit(w, "r1", id, 1, `${w.credential.agent}/${id}`, SHA2, "ok");
+      uc.verify(coord, "r1", id, 1, SHA2, true, "ok");
+    };
+    finish(w1, "u1"); finish(w2, "u2");
+    uc.move(coord, "r1", "start_integration", 1);
+    uc.integrate(coord, "r1", "u1", 1, SHA);
+    uc.integrate(coord, "r1", "u2", 1, SHA);
+    uc.move(coord, "r1", "request_review", 1);
+    // Fix work can only be planned while integrating, by the coordinator.
+    const fix = (id: string) => [{ id, title: "fix", ownedPaths: ["src/a"], dependsOn: [], verify: "bun test src/a" }];
+    expect(kind(() => uc.proposeFix(coord, "r1", 1, fix("f1")))).toBe("state");
+    uc.move(rev, "r1", "review_failed", null, "src/a breaks on empty input");
+    expect(kind(() => uc.proposeFix(w1, "r1", 1, fix("f1")))).toBe("forbidden");
+    // The operator answers the plan gate; it does not write the plan it answers.
+    expect(kind(() => uc.proposeFix(op, "r1", 1, fix("f1")))).toBe("forbidden");
+    expect(kind(() => uc.proposeFix(coord, "r1", 1, fix("u1")))).toBe("invalid");
+    const planned = uc.proposeFix(coord, "r1", 1, fix("f1"));
+    expect(planned.run.state).toBe("awaiting_decomposition_gate");
+    expect(planned.run.fixPlans).toBe(1);
+    // The operator rejects the fix plan: back to integrating, earlier work still integrated.
+    const rejected = uc.move(op, "r1", "reject_decomposition", null);
+    expect(rejected.run.state).toBe("integrating");
+    expect(rejected.units.map((u) => [u.id, u.state])).toEqual([["u1", "integrated"], ["u2", "integrated"], ["f1", "dropped"]]);
+    uc.proposeFix(coord, "r1", 1, fix("f2"));
+    uc.move(op, "r1", "approve_decomposition", null);
+    finish(w1, "f2");
+    uc.move(coord, "r1", "start_integration", 1);
+    uc.integrate(coord, "r1", "f2", 1, SHA2);
+    uc.move(coord, "r1", "request_review", 1);
+    uc.move(rev, "r1", "review_failed", null, "still broken");
+    // maxFixRounds is 2 in this task, and two fix plans were proposed.
+    expect(kind(() => uc.proposeFix(coord, "r1", 1, fix("f3")))).toBe("budget");
+    expect(uc.events(0, 200, "r1").filter((e) => e.kind === "fix_proposed").length).toBe(2);
+  });
+
   test("a restarted agent gets a new incarnation and the old token stops working", () => {
     const { uc, agent, coord } = runningRun();
     const w1 = agent("worker", "w1");
