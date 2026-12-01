@@ -159,6 +159,25 @@ Stopping after phase 3 gives the multi-agent outcome with today's architecture. 
 6. Default per-run limits (agents, wall time, spend).
 7. Which real project gets the first swarm run. `.4` has no real fleet yet.
 
+### 7.1 Owner answers (2026-12-01)
+
+| # | Decision | Answer |
+|---|---|---|
+| 1 | Approach | B, federated mesh over the tailnet |
+| 2 | Unit assignment | Coordinator assigns within the operator-approved run budget; anything outside the budget goes to the operator |
+| 3 | Operator signing key | MacBook keychain |
+| 4 | Shared code remote | GitHub repositories |
+| 5 | Coordinator failover | Operator-only transfer; no pre-approved policy |
+| 6 | Default per-run limits | 5 agents, 48 hours wall time, 1000 USD spend |
+| 7 | First real swarm run | https://github.com/kolezka/spiderfoottoe |
+
+Consequences for the design:
+
+- Section 5.3: the default assignment policy is coordinator-assigns inside the approved budget; `operator-picks` applies outside it. Bids stay advisory.
+- Section 5.5: a dead coordinator freezes the run until the operator grants a new coordinator lease. No run-level failover policy is implemented.
+- Section 5.1: gate decisions are signed only while the MacBook is online and unlocked. A keychain key cannot sign from a host, which matches invariant 5.
+- The limits are ceilings a run may not exceed, not spending authorization. Each paid run (phase 2 smoke, the first spiderfoottoe run) still needs its own approval.
+
 ## 8. Left to the builder
 
 Message encoding (JSON with detached Ed25519 signatures is the default), table layouts, gossip interval, descriptor TTL tuning, exact MCP tool shapes, and UI details within the existing tokens.
