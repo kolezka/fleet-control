@@ -26,7 +26,7 @@ export function meshSettingsFromEnv(env: Record<string, string | undefined>): Me
   if (!Number.isSafeInteger(maxAgents) || maxAgents < 0 || maxAgents > 64) throw new Error("FLEET_CONTROL_MESH_MAX_AGENTS must be 0-64");
   const gossipSeconds = Number(env.FLEET_CONTROL_MESH_GOSSIP_SECONDS ?? "15");
   // Below the 60 s descriptor lifetime with room for a missed round, so a live host does not flicker to unknown.
-  if (!Number.isSafeInteger(gossipSeconds) || gossipSeconds < 2 || gossipSeconds > 25) throw new Error("FLEET_CONTROL_MESH_GOSSIP_SECONDS must be 2-25");
+  if (!Number.isSafeInteger(gossipSeconds) || gossipSeconds < 6 || gossipSeconds > 25) throw new Error("FLEET_CONTROL_MESH_GOSSIP_SECONDS must be 6-25");
   const peerTokenFile = env.FLEET_CONTROL_MESH_PEER_TOKEN_FILE?.trim() || null;
   return { name, keyFile, operatorKey, peerTokenFile, harnesses: list(env.FLEET_CONTROL_MESH_HARNESSES), models: list(env.FLEET_CONTROL_MESH_MODELS), maxAgents, gossipSeconds };
 }

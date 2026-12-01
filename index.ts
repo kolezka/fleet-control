@@ -20,7 +20,8 @@ import { Store } from "./src/data/store.ts";
 import { SwarmStore } from "./src/data/swarm.ts";
 import { swarmUseCases } from "./src/application/swarm.ts";
 import { MeshStore } from "./src/data/mesh.ts";
-import { loadOrCreateHostKey } from "./src/data/host-key.ts";
+import { loadOrCreateHostKey, readPrivateFile } from "./src/data/host-key.ts";
+import { snapshotFetcher } from "./src/data/mesh-fetch.ts";
 import { meshUseCases } from "./src/application/mesh.ts";
 import { meshSettingsFromEnv } from "./src/mesh-config.ts";
 import { Leases } from "./src/data/leases.ts";
@@ -203,21 +204,27 @@ const meshSetup = () => {
   let settings;
   try { settings = meshSettingsFromEnv(process.env); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
   if (!settings) return undefined;
-  const signer = loadOrCreateHostKey(settings.keyFile);
-  const peerToken = settings.peerTokenFile ? readFileSync(settings.peerTokenFile, "utf8").trim() : null;
+  let signer, peerToken;
+  try {
+    signer = loadOrCreateHostKey(settings.keyFile);
+    peerToken = settings.peerTokenFile ? readPrivateFile(settings.peerTokenFile, "mesh peer token").trim() : null;
+  } catch (e) { console.error(`mesh: ${e instanceof Error ? e.message : String(e)}`); process.exit(1); }
   const mesh = meshUseCases({
     store: new MeshStore(store.db),
     operatorKey: settings.operatorKey,
     self: { name: settings.name, signer },
     describe: () => ({ harnesses: settings.harnesses, models: settings.models, maxAgents: settings.maxAgents, runningAgents: (agentStore?.list() ?? []).filter((a) => keepsFleetRow(a.state)).length }),
-    fetchSnapshot: async (url) => {
-      const res = await fetch(url, { headers: peerToken ? { authorization: `Bearer ${peerToken}` } : {}, signal: AbortSignal.timeout(5000) });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
-    },
+    fetchSnapshot: snapshotFetcher(peerToken),
   });
   console.log(`mesh on as ${settings.name}, host key ${signer.publicKey}`);
+  let running = false;
   const round = async () => {
+    // A slow peer can hold a round past the interval; skip instead of stacking rounds.
+    if (running) return;
+    running = true;
+    try { await roundBody(); } finally { running = false; }
+  };
+  const roundBody = async () => {
     try { mesh.publishSelf(); } catch (e) { console.warn(`mesh publish: ${e instanceof Error ? e.message : String(e)}`); }
     for (const p of await mesh.gossipOnce()) {
       if (!p.ok) console.warn(`mesh pull ${p.host}: ${p.error}`);

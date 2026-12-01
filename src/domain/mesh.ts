@@ -7,8 +7,18 @@ export class MeshError extends Error {
   }
 }
 
-// Raw Ed25519 public keys travel as base64url of their 32 bytes.
-const KEY = /^[A-Za-z0-9_-]{43}$/;
+// Raw Ed25519 public keys travel as base64url of their 32 bytes. The last character carries 4 data bits, so its
+// low 2 bits must be zero; otherwise two strings name one key and a membership entry would not match the host's own.
+const KEY = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+// 64-byte signatures: 86 characters, the last carrying 2 data bits.
+export const isSig = (s: unknown): s is string => typeof s === "string" && /^[A-Za-z0-9_-]{85}[AQgw]$/.test(s);
+// Counters (membership version, descriptor seq) stay well inside safe integers, so nobody can pin the maximum.
+const MAX_COUNTER = 2 ** 40;
+const counter = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1 && v <= MAX_COUNTER;
+const onlyKeys = (o: Record<string, unknown>, keys: string[], what: string) => {
+  const extra = Object.keys(o).filter((k) => !keys.includes(k));
+  if (extra.length) throw new MeshError("invalid", `${what} has unknown fields: ${extra.join(", ")}`);
+};
 const NAME = /^[A-Za-z0-9._-]{1,64}$/;
 export const isKey = (k: unknown): k is string => typeof k === "string" && KEY.test(k);
 
@@ -46,16 +56,20 @@ const count = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v 
 export function parseMembership(v: unknown): Membership {
   const m = v as Record<string, unknown> | null;
   if (!m || m.kind !== "membership") throw new MeshError("invalid", "not a membership document");
-  if (typeof m.version !== "number" || !Number.isInteger(m.version) || m.version < 1) throw new MeshError("invalid", "version must be a positive integer");
+  onlyKeys(m, ["kind", "version", "issuedAt", "hosts"], "membership");
+  if (!counter(m.version)) throw new MeshError("invalid", `version must be an integer 1..${MAX_COUNTER}`);
   if (!isoTime(m.issuedAt)) throw new MeshError("invalid", "issuedAt must be an ISO time");
   if (!Array.isArray(m.hosts) || m.hosts.length === 0 || m.hosts.length > 64) throw new MeshError("invalid", "hosts must list 1 to 64 hosts");
   const names = new Set<string>(), keys = new Set<string>();
   const hosts = m.hosts.map((h: Record<string, unknown>) => {
-    if (!h || typeof h.name !== "string" || !NAME.test(h.name)) throw new MeshError("invalid", "host name is not valid");
+    if (!h || typeof h !== "object" || typeof h.name !== "string" || !NAME.test(h.name)) throw new MeshError("invalid", "host name is not valid");
+    onlyKeys(h, ["name", "key", "url"], `host ${h.name}`);
     if (!isKey(h.key)) throw new MeshError("invalid", `host ${h.name}: key is not a raw Ed25519 public key`);
     let url: URL;
     try { url = new URL(String(h.url)); } catch { throw new MeshError("invalid", `host ${h.name}: url is not a URL`); }
     if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new MeshError("invalid", `host ${h.name}: url must be http(s) without credentials`);
+    // Refused, not rewritten: the signed bytes are relayed as they are, so they must already be the form hosts use.
+    if (h.url !== url.origin + "/") throw new MeshError("invalid", `host ${h.name}: url must be written as ${url.origin}/`);
     if (names.has(h.name) || keys.has(h.key)) throw new MeshError("invalid", `host ${h.name}: name or key repeated`);
     names.add(h.name); keys.add(h.key);
     return { name: h.name, key: h.key, url: url.origin + "/" };
@@ -75,8 +89,9 @@ export function acceptMembership(current: Membership | null, signed: Signed<unkn
 export function parseCapability(v: unknown): Capability {
   const c = v as Record<string, unknown> | null;
   if (!c || c.kind !== "capability") throw new MeshError("invalid", "not a capability descriptor");
+  onlyKeys(c, ["kind", "host", "seq", "issuedAt", "expiresAt", "harnesses", "models", "maxAgents", "runningAgents"], "descriptor");
   if (typeof c.host !== "string" || !NAME.test(c.host)) throw new MeshError("invalid", "host name is not valid");
-  if (typeof c.seq !== "number" || !Number.isInteger(c.seq) || c.seq < 1) throw new MeshError("invalid", "seq must be a positive integer");
+  if (!counter(c.seq)) throw new MeshError("invalid", `seq must be an integer 1..${MAX_COUNTER}`);
   if (!isoTime(c.issuedAt) || !isoTime(c.expiresAt)) throw new MeshError("invalid", "issuedAt and expiresAt must be ISO times");
   if (!strings(c.harnesses) || !strings(c.models)) throw new MeshError("invalid", "harnesses and models must be short string lists");
   if (!count(c.maxAgents) || !count(c.runningAgents)) throw new MeshError("invalid", "agent counts must be 0..1000");
@@ -85,7 +100,7 @@ export function parseCapability(v: unknown): Capability {
 
 // Takes a descriptor whose signature the caller verified as made by `signer`. The signer must be the member
 // key of the host it describes; a host cannot speak for another. Older or equal seq loses to what is held.
-export function acceptCapability(membership: Membership | null, held: Capability | undefined, signed: Signed<unknown>, now: Date): Capability {
+export function acceptCapability(membership: Membership | null, held: Signed<Capability> | undefined, signed: Signed<unknown>, now: Date): Capability {
   if (!membership) throw new MeshError("forbidden", "no membership yet; descriptors cannot be checked");
   const c = parseCapability(signed.body);
   const member = membership.hosts.find((h) => h.name === c.host);
@@ -95,23 +110,29 @@ export function acceptCapability(membership: Membership | null, held: Capability
   if (expires <= issued || expires - issued > MAX_TTL_SECONDS * 1000) throw new MeshError("invalid", `descriptor lifetime must be 1..${MAX_TTL_SECONDS} s`);
   if (issued - now.getTime() > MAX_CLOCK_SKEW_SECONDS * 1000) throw new MeshError("invalid", "descriptor issued in the future");
   if (expires <= now.getTime()) throw new MeshError("stale", `descriptor for ${c.host} expired`);
-  if (held && c.seq <= held.seq) throw new MeshError("stale", `descriptor seq ${c.seq} is not newer than ${held.seq}`);
+  // A host that comes back with a fresh database or a new key restarts its seq; that must not lock it out.
+  if (held && held.signer === signed.signer && Date.parse(held.body.expiresAt) > now.getTime() && c.seq <= held.body.seq) {
+    throw new MeshError("stale", `descriptor seq ${c.seq} is not newer than ${held.body.seq}`);
+  }
   return c;
 }
 
-// What the mesh knows about a member right now. A lapsed or missing descriptor is unknown, never "free".
+// What the mesh knows about a member right now. A lapsed or missing descriptor, or one signed by a key the
+// membership no longer lists for that host, is unknown, never "free".
 export type HostStatus = { name: string; url: string; status: "live" | "unknown"; capability: Capability | null; reason: string };
-export function hostStatuses(membership: Membership | null, held: Map<string, Capability>, now: Date): HostStatus[] {
+export function hostStatuses(membership: Membership | null, held: Map<string, Signed<Capability>>, now: Date): HostStatus[] {
   return (membership?.hosts ?? []).map((h) => {
-    const c = held.get(h.name);
-    if (!c) return { name: h.name, url: h.url, status: "unknown", capability: null, reason: "no descriptor received" };
+    const d = held.get(h.name);
+    if (!d || d.signer !== h.key) return { name: h.name, url: h.url, status: "unknown", capability: null, reason: "no descriptor received" };
+    const c = d.body;
     if (Date.parse(c.expiresAt) <= now.getTime()) return { name: h.name, url: h.url, status: "unknown", capability: c, reason: `descriptor expired at ${c.expiresAt}` };
     return { name: h.name, url: h.url, status: "live", capability: c, reason: "" };
   });
 }
 
-// Drops descriptors of hosts no longer in the membership, so a removed host's offers stop counting at once.
-export function pruneToMembers(membership: Membership, held: Map<string, Capability>): Map<string, Capability> {
-  const names = new Set(membership.hosts.map((h) => h.name));
-  return new Map([...held].filter(([name]) => names.has(name)));
+// Keeps only descriptors of current members signed by their current key, so a removed or re-keyed host's
+// offers stop counting at once.
+export function keptDescriptors(membership: Membership, held: Signed<Capability>[]): Signed<Capability>[] {
+  const keys = new Map(membership.hosts.map((h) => [h.name, h.key]));
+  return held.filter((d) => keys.get(d.body.host) === d.signer);
 }

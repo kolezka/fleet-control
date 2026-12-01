@@ -1,5 +1,5 @@
-// Mesh documents as received: the current signed membership and each member's latest signed descriptor.
-// Stored signed, so any host can pass them on and every receiver checks them again.
+// Mesh documents exactly as received and signed: the current membership and each member's latest descriptor.
+// The original bytes' meaning is kept (no rewriting), so any host can pass them on and every receiver checks them again.
 import type { Database } from "bun:sqlite";
 import type { Capability, Membership, Signed } from "../domain/mesh.ts";
 
@@ -15,15 +15,16 @@ export class MeshStore {
     return row ? JSON.parse(row.doc) : null;
   }
 
-  // Replaces membership only with a higher version, checked again here so two writers cannot go backwards,
-  // and drops descriptors of hosts that left in the same transaction.
-  saveMembership(doc: Signed<Membership>): boolean {
+  // Writes `doc` if `replaces(current)` still holds inside the transaction, then keeps only the descriptors
+  // `keep` allows under the new membership. The caller decides; the transaction makes the decision stick.
+  saveMembership(doc: Signed<Membership>, replaces: (current: Signed<Membership> | null) => boolean, keep: (held: Signed<Capability>[]) => Signed<Capability>[]): boolean {
     return this.db.transaction(() => {
-      const r = this.db.query("INSERT INTO mesh_membership (id, version, doc) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version, doc = excluded.doc WHERE excluded.version > mesh_membership.version")
+      if (!replaces(this.membership())) return false;
+      this.db.query("INSERT INTO mesh_membership (id, version, doc) VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version, doc = excluded.doc")
         .run(doc.body.version, JSON.stringify(doc));
-      if (r.changes !== 1) return false;
-      const names = doc.body.hosts.map((h) => h.name);
-      this.db.query(`DELETE FROM mesh_capabilities WHERE host NOT IN (${names.map(() => "?").join(",")})`).run(...names);
+      const held = this.capabilities();
+      const kept = new Set(keep(held).map((d) => d.body.host));
+      for (const d of held) if (!kept.has(d.body.host)) this.db.query("DELETE FROM mesh_capabilities WHERE host = ?").run(d.body.host);
       return true;
     }).immediate();
   }
@@ -32,11 +33,15 @@ export class MeshStore {
     return this.db.query<{ doc: string }, []>("SELECT doc FROM mesh_capabilities ORDER BY host").all().map((r) => JSON.parse(r.doc));
   }
 
-  // Keeps the higher seq per host.
-  saveCapability(doc: Signed<Capability>): boolean {
-    const r = this.db.query("INSERT INTO mesh_capabilities (host, seq, doc) VALUES (?, ?, ?) ON CONFLICT (host) DO UPDATE SET seq = excluded.seq, doc = excluded.doc WHERE excluded.seq > mesh_capabilities.seq")
-      .run(doc.body.host, doc.body.seq, JSON.stringify(doc));
-    return r.changes === 1;
+  // Writes `doc` if `replaces(held)` still holds inside the transaction.
+  saveCapability(doc: Signed<Capability>, replaces: (held: Signed<Capability> | undefined) => boolean): boolean {
+    return this.db.transaction(() => {
+      const row = this.db.query<{ doc: string }, [string]>("SELECT doc FROM mesh_capabilities WHERE host = ?").get(doc.body.host);
+      if (!replaces(row ? JSON.parse(row.doc) : undefined)) return false;
+      this.db.query("INSERT INTO mesh_capabilities (host, seq, doc) VALUES (?, ?, ?) ON CONFLICT (host) DO UPDATE SET seq = excluded.seq, doc = excluded.doc")
+        .run(doc.body.host, doc.body.seq, JSON.stringify(doc));
+      return true;
+    }).immediate();
   }
 
   // This host's descriptor sequence. It only rises, also across restarts, so peers never see a reused seq.

@@ -84,3 +84,47 @@ test("a key rotated out of the membership cannot publish, and an unreachable pee
   const out = await uc.gossipOnce();
   expect(out).toEqual([{ host: "ws15", ok: false, error: "unreachable http://10.0.0.2:4871/api/mesh/snapshot", accepted: [], refused: [] }]);
 });
+
+test("membership passes through a host unchanged, so a third host still verifies the operator's signature", () => {
+  const { uc: a } = node("ws4", ws4);
+  const { uc: c } = node("ws15", ws15);
+  a.receive([membershipDoc(1, [["ws4", ws4], ["ws15", ws15]])]);
+  a.publishSelf();
+  const relayed = c.receive(a.snapshot().docs);
+  expect(relayed.refused).toEqual([]);
+  expect(relayed.accepted).toEqual(["membership v1", "capability ws4#1"]);
+});
+
+test("rotating the operator key retires what the old key signed, including an inflated version", () => {
+  const db = new Database(":memory:");
+  const store = new MeshStore(db);
+  const make = (operatorKey: string) => meshUseCases({ store, operatorKey, self: { name: "ws4", signer: ws4 }, describe: () => ({ harnesses: [], models: [], maxAgents: 0, runningAgents: 0 }), fetchSnapshot: async () => ({ docs: [] }), now: () => new Date(Date.UTC(2026, 11, 1, 10)) });
+  // The leaked key signs a huge version; the operator then rotates to a new key.
+  expect(make(intruder.publicKey).receive([membershipDoc(2 ** 40, [["ws4", ws4]], intruder)]).accepted).toEqual([`membership v${2 ** 40}`]);
+  const rotated = make(operator.publicKey);
+  expect(rotated.membership()).toBeNull();
+  expect(rotated.snapshot().docs).toEqual([]);
+  expect(rotated.receive([membershipDoc(1, [["ws4", ws4]])]).accepted).toEqual(["membership v1"]);
+});
+
+test("a host reinstalled with a new key and fresh database is live again at once, and the old key's descriptor stops counting", () => {
+  const { uc, clock } = node("ws4", ws4);
+  uc.receive([membershipDoc(1, [["ws4", ws4], ["ws15", ws15]])]);
+  const at = new Date(clock.t).toISOString(), until = new Date(clock.t + 60_000).toISOString();
+  const old = ws15.sign({ kind: "capability", host: "ws15", seq: 500, issuedAt: at, expiresAt: until, harnesses: [], models: [], maxAgents: 2, runningAgents: 0 });
+  expect(uc.receive([old]).accepted).toEqual(["capability ws15#500"]);
+  const fresh = signerFromPem(newKeyPem());
+  uc.receive([membershipDoc(2, [["ws4", ws4], ["ws15", fresh]])]);
+  // The new membership drops the old key's descriptor at once.
+  expect(uc.status().hosts.find((h) => h.name === "ws15")!.status).toBe("unknown");
+  const restarted = fresh.sign({ ...old.body, seq: 1 });
+  expect(uc.receive([restarted]).accepted).toEqual(["capability ws15#1"]);
+  expect(uc.status().hosts.find((h) => h.name === "ws15")!.status).toBe("live");
+});
+
+test("a peer sending more documents than a mesh holds is refused as a whole", async () => {
+  const docs = Array.from({ length: 66 }, () => ({}));
+  const uc = meshUseCases({ store: new MeshStore(new Database(":memory:")), operatorKey: operator.publicKey, self: { name: "ws4", signer: ws4 }, describe: () => ({ harnesses: [], models: [], maxAgents: 0, runningAgents: 0 }), fetchSnapshot: async () => ({ docs }) });
+  uc.receive([membershipDoc(1, [["ws4", ws4], ["ws15", ws15]])]);
+  expect(await uc.gossipOnce()).toEqual([{ host: "ws15", ok: false, error: "snapshot has 66 documents, more than 65", accepted: [], refused: [] }]);
+});

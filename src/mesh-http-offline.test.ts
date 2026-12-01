@@ -92,3 +92,11 @@ test("without a token the snapshot is refused; without mesh it is unavailable", 
     expect((await fetch(`${plain.url}api/mesh/status`, { headers: { authorization: `Bearer ${TOKENS.viewer}` } })).status).toBe(503);
   } finally { plain.stop(true); }
 });
+
+test("the membership route takes only membership documents and maps a malformed signer to 400", async () => {
+  a.mesh.publishSelf();
+  const descriptor = a.mesh.snapshot().docs.find((d) => (d.body as { kind: string }).kind === "capability");
+  expect((await post(a, TOKENS.operator, descriptor)).status).toBe(400);
+  const bad = { ...membership(3), signer: "a".repeat(43) };
+  expect((await post(a, TOKENS.operator, bad)).status).toBe(400);
+});

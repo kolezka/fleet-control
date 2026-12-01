@@ -148,7 +148,15 @@ const targets: Target[] = [
       ["membership may go backwards", "if (current && next.version <= current.version) throw", "if (false) throw"],
       ["descriptor for another host", "if (member.key !== signed.signer) throw", "if (false) throw"],
       ["descriptor from a non-member", "if (!member) throw new MeshError(\"forbidden\", `${c.host} is not a member`);", ""],
-      ["descriptor replay", "if (held && c.seq <= held.seq) throw", "if (false) throw"],
+      ["descriptor replay", "&& c.seq <= held.body.seq) {", "&& false) {"],
+      ["lapsed descriptor blocks a restart", "if (held && held.signer === signed.signer && Date.parse(held.body.expiresAt) > now.getTime() &&", "if (held &&"],
+      ["url rewritten silently", "if (h.url !== url.origin + \"/\") throw", "if (false) throw"],
+      ["unbounded version", "v >= 1 && v <= MAX_COUNTER;", "v >= 1;"],
+      ["unknown fields kept", "if (extra.length) throw", "if (false) throw"],
+      ["non-canonical key spelling", "const KEY = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;", "const KEY = /^[A-Za-z0-9_-]{43}$/;"],
+      ["future descriptor accepted", "if (issued - now.getTime() > MAX_CLOCK_SKEW_SECONDS * 1000) throw", "if (false) throw"],
+      ["overlong descriptor accepted", "if (expires <= issued || expires - issued > MAX_TTL_SECONDS * 1000) throw", "if (expires <= issued) throw"],
+      ["re-keyed descriptor live", "if (!d || d.signer !== h.key) return", "if (!d) return"],
       ["lapsed descriptor still live", "if (Date.parse(c.expiresAt) <= now.getTime()) return { name: h.name, url: h.url, status: \"unknown\"", "if (false) return { name: h.name, url: h.url, status: \"unknown\""],
     ],
   },
@@ -157,15 +165,15 @@ const targets: Target[] = [
     test: "src/data/host-key.test.ts",
     mutations: [
       ["signature not checked", "if (!verify(null, bytes, pub, Buffer.from(d.sig, \"base64url\"))) throw", "if (false) throw"],
-      ["readable key accepted", "if (mode & 0o077) throw", "if (false) throw"],
+      ["readable key accepted", "if (st.mode & 0o077) throw", "if (false) throw"],
       ["key created world readable", "writeFileSync(path, newKeyPem(), { mode: 0o600, flag: \"wx\" });", "writeFileSync(path, newKeyPem(), { mode: 0o644, flag: \"wx\" });"],
     ],
   },
   {
     file: "src/data/mesh.ts",
-    test: "src/application/mesh.test.ts",
+    test: "src/data/mesh.test.ts",
     mutations: [
-      ["removed host keeps descriptor", "this.db.query(`DELETE FROM mesh_capabilities WHERE host NOT IN", "if (0) this.db.query(`DELETE FROM mesh_capabilities WHERE host NOT IN"],
+      ["removed host keeps descriptor", "if (!kept.has(d.body.host)) this.db.query", "if (false) this.db.query"],
     ],
   },
   {
@@ -173,7 +181,9 @@ const targets: Target[] = [
     test: "src/application/mesh.test.ts",
     mutations: [
       ["publish under a rotated key", "if (me.key !== self.signer.publicKey) throw", "if (false) throw"],
-      ["snapshot relays lapsed descriptors", "store.capabilities().filter((c) => Date.parse(c.body.expiresAt) > t)", "store.capabilities()"],
+      ["snapshot relays lapsed descriptors", ".filter((c) => Date.parse(c.body.expiresAt) > t)", ""],
+      ["stored membership from an old operator key", "return m && m.signer === operatorKey ? m : null;", "return m;"],
+      ["snapshot size unbounded", "if (body.docs.length > MAX_SNAPSHOT_DOCS) return", "if (false) return"],
       ["peer failure is fatal", "return { host: h.name, ok: false, error: e instanceof Error ? e.message : String(e), accepted: [], refused: [] };", "throw e;"],
     ],
   },
@@ -181,8 +191,18 @@ const targets: Target[] = [
     file: "src/server.ts",
     test: "src/mesh-http-offline.test.ts",
     mutations: [
-      ["membership with any token", "requirePermission(who ?? undefined, \"answer\");\n            const r = mesh.receive", "const r = mesh.receive"],
+      ["membership with any token", "requirePermission(who ?? undefined, \"answer\");\n            const doc: unknown", "const doc: unknown"],
+      ["descriptor posted as membership", "if ((doc as { body?: { kind?: unknown } } | null)?.body?.kind !== \"membership\") return", "if (false) return"],
       ["membership from a foreign origin", "if (!mesh) return noMesh();\n          if (!originAllowed(req)) return forbidden();", "if (!mesh) return noMesh();"],
+    ],
+  },
+  {
+    file: "src/data/mesh-fetch.ts",
+    test: "src/data/mesh-fetch.test.ts",
+    mutations: [
+      ["redirects followed", "redirect: \"error\", ", ""],
+      ["no streamed cap", "if (size > maxBytes) { await reader.cancel(); throw", "if (false) { await reader.cancel(); throw"],
+      ["token not sent", "headers: token ? { authorization: `Bearer ${token}` } : {}", "headers: {}"],
     ],
   },
 ];

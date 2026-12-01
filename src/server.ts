@@ -409,9 +409,11 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
           if (!originAllowed(req)) return forbidden();
           try {
             requirePermission(who ?? undefined, "answer");
-            const r = mesh.receive([await req.json()]);
+            const doc: unknown = await req.json();
+            if ((doc as { body?: { kind?: unknown } } | null)?.body?.kind !== "membership") return Response.json({ error: { kind: "invalid", message: "only a signed membership document is accepted here" } }, { status: 400 });
+            const r = mesh.receive([doc]);
             const refused = r.refused[0];
-            if (refused) return Response.json({ error: { kind: refused.kind, message: refused.message } }, { status: refused.kind === "error" ? 500 : meshStatus[refused.kind] });
+            if (refused) return Response.json({ error: { kind: refused.kind, message: refused.message } }, { status: refused.kind === "error" ? 400 : meshStatus[refused.kind] });
             return Response.json({ accepted: r.accepted, status: mesh.status() });
           } catch (e) {
             if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
