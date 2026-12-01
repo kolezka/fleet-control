@@ -188,7 +188,9 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
       return view(runId);
     },
 
-    move(caller: SwarmCaller, runId: string, move: RunMove, epoch: number | null, note = "", expected?: { state: string; revision: number }): RunView {
+    // `record` runs inside the same transaction after the move, so a proof that must be logged with the move
+    // (a signed gate decision) is stored with it or the move does not happen.
+    move(caller: SwarmCaller, runId: string, move: RunMove, epoch: number | null, note = "", expected?: { state: string; revision: number }, record?: () => void): RunView {
       if (move === "propose_decomposition") throw new SwarmError("invalid", "use proposeDecomposition");
       store.write((tx) => {
         const actor = actorOf(caller);
@@ -216,16 +218,17 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
           tx.saveUnit(u);
           tx.event(runId, u.id, "outcome_unknown", "system", `run ${next.state}; lease of ${units[i]!.lease?.holder} epoch ${units[i]!.lease?.epoch} ended`);
         });
+        record?.();
       });
       return view(runId);
     },
 
     // The operator's gate answer from a page. Only the human gate moves, bound to the run revision shown.
-    answerGate(caller: SwarmCaller, runId: string, move: string, expected: { state: string; revision: number }, note = ""): RunView {
+    answerGate(caller: SwarmCaller, runId: string, move: string, expected: { state: string; revision: number }, note = "", record?: () => void): RunView {
       if (caller.kind !== "operator") throw new SwarmError("forbidden", "only the operator answers gates");
       if (!isGateMove(move)) throw new SwarmError("invalid", `move must be one of ${GATE_MOVES.join(", ")}`);
       if (!Number.isInteger(expected.revision) || expected.revision < 1) throw new SwarmError("invalid", "expected revision must be a positive integer");
-      return api.move(caller, runId, move, null, note, expected);
+      return api.move(caller, runId, move, null, note, expected, record);
     },
 
     assign(caller: SwarmCaller, runId: string, unitId: string, epoch: number | null, input: AssignInput): RunView {

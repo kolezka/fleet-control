@@ -24,41 +24,49 @@ export function parseEntry(v: unknown): LogEntry {
   if (typeof e.at !== "string" || Number.isNaN(Date.parse(e.at)) || new Date(e.at).toISOString() !== e.at) throw new MeshError("invalid", "entry at must be an ISO time");
   if (typeof e.type !== "string" || !TYPE.test(e.type)) throw new MeshError("invalid", "entry type is not valid");
   if (e.data === undefined) throw new MeshError("invalid", "entry data is missing");
-  if (JSON.stringify(e.data).length > MAX_DATA_BYTES) throw new MeshError("invalid", `entry data is over ${MAX_DATA_BYTES} bytes`);
+  if (Buffer.byteLength(JSON.stringify(e.data), "utf8") > MAX_DATA_BYTES) throw new MeshError("invalid", `entry data is over ${MAX_DATA_BYTES} bytes`);
   return { kind: "entry", host: e.host, seq: e.seq, prev: e.prev, at: e.at, type: e.type, data: e.data };
 }
 
 // Decides whether `entry` (signature verified as made by `signer`) extends the chain whose last link is `head`.
-// `signerKey` is the member key the membership lists for entry.host. Returns "append", or "have" for a copy
+// `signerKey` is the key the membership allows for entry.host at entry.seq (see keyForEntry). Returns "append", or "have" for a copy
 // already held (same seq, same hash). Anything else is a gap, a fork or a forgery and is refused.
 export function checkLink(head: Head | null, held: { hash: string } | null, entry: LogEntry, entryHash: string, signer: string, signerKey: string | undefined): "append" | "have" {
   if (!signerKey) throw new MeshError("forbidden", `${entry.host} is not a member`);
   if (signer !== signerKey) throw new MeshError("forbidden", `entry for ${entry.host} is not signed by its member key`);
   if (held) {
     if (held.hash === entryHash) return "have";
-    throw new MeshError("signature", `fork: ${entry.host}#${entry.seq} differs from the copy held`);
+    throw new MeshError("fork", `fork: ${entry.host}#${entry.seq} differs from the copy held`);
   }
   const expectSeq = (head?.seq ?? 0) + 1;
   if (entry.seq !== expectSeq) throw new MeshError("stale", `gap: ${entry.host}#${entry.seq} arrived before #${expectSeq}`);
   const expectPrev = head?.hash ?? GENESIS;
-  if (entry.prev !== expectPrev) throw new MeshError("signature", `chain broken at ${entry.host}#${entry.seq}: prev does not match #${expectSeq - 1}`);
+  if (entry.prev !== expectPrev) throw new MeshError("fork", `chain broken at ${entry.host}#${entry.seq}: prev does not match #${expectSeq - 1}`);
   return "append";
 }
 
 // An operator decision on a swarm gate, signed by the operator key so any host can check it without asking
-// the host that holds the run. Bound to the run's state and revision like a page answer.
-export type GateDecision = { kind: "gate"; runId: string; move: string; expectedState: string; expectedRevision: number; issuedAt: string; note: string };
+// the host that holds the run. Bound to that host, the run's state and revision like a page answer, and it
+// lapses at expiresAt, so a decision nobody delivered cannot be held back and used much later.
+export type GateDecision = { kind: "gate"; host: string; runId: string; move: string; expectedState: string; expectedRevision: number; issuedAt: string; expiresAt: string; note: string };
+export const MAX_GATE_LIFETIME_SECONDS = 24 * 3600;
+const isoTime = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString() === v;
 
-export function acceptGate(signed: Signed<unknown>, operatorKey: string): GateDecision {
+export function acceptGate(signed: Signed<unknown>, operatorKey: string, host: string, now: Date): GateDecision {
   if (signed.signer !== operatorKey) throw new MeshError("forbidden", "gate decision is not signed by the operator key");
   const g = signed.body as Record<string, unknown> | null;
   if (!g || typeof g !== "object" || g.kind !== "gate") throw new MeshError("invalid", "not a gate decision");
-  const extra = Object.keys(g).filter((k) => !["kind", "runId", "move", "expectedState", "expectedRevision", "issuedAt", "note"].includes(k));
+  const extra = Object.keys(g).filter((k) => !["kind", "host", "runId", "move", "expectedState", "expectedRevision", "issuedAt", "expiresAt", "note"].includes(k));
   if (extra.length) throw new MeshError("invalid", `gate decision has unknown fields: ${extra.join(", ")}`);
   if (typeof g.runId !== "string" || !g.runId || g.runId.length > 200) throw new MeshError("invalid", "gate runId is not valid");
   if (typeof g.move !== "string" || typeof g.expectedState !== "string") throw new MeshError("invalid", "gate move and expectedState are required");
   if (typeof g.expectedRevision !== "number" || !Number.isSafeInteger(g.expectedRevision) || g.expectedRevision < 1) throw new MeshError("invalid", "gate expectedRevision must be a positive integer");
-  if (typeof g.issuedAt !== "string" || Number.isNaN(Date.parse(g.issuedAt))) throw new MeshError("invalid", "gate issuedAt must be an ISO time");
+  if (!isoTime(g.issuedAt) || !isoTime(g.expiresAt)) throw new MeshError("invalid", "gate issuedAt and expiresAt must be ISO times");
   if (typeof g.note !== "string" || g.note.length > 2000) throw new MeshError("invalid", "gate note must be a string up to 2000 characters");
-  return { kind: "gate", runId: g.runId, move: g.move, expectedState: g.expectedState, expectedRevision: g.expectedRevision, issuedAt: g.issuedAt, note: g.note };
+  if (g.host !== host) throw new MeshError("forbidden", `gate decision is for host ${String(g.host)}, not ${host}`);
+  const life = (Date.parse(g.expiresAt) - Date.parse(g.issuedAt)) / 1000;
+  if (life <= 0 || life > MAX_GATE_LIFETIME_SECONDS) throw new MeshError("invalid", `gate decision must expire within ${MAX_GATE_LIFETIME_SECONDS} seconds of issue`);
+  if (Date.parse(g.issuedAt) > now.getTime() + 30_000) throw new MeshError("stale", "gate decision is issued in the future");
+  if (Date.parse(g.expiresAt) <= now.getTime()) throw new MeshError("stale", `gate decision expired at ${g.expiresAt}`);
+  return { kind: "gate", host, runId: g.runId, move: g.move, expectedState: g.expectedState, expectedRevision: g.expectedRevision, issuedAt: g.issuedAt, expiresAt: g.expiresAt, note: g.note };
 }

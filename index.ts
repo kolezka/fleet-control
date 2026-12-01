@@ -241,7 +241,11 @@ const meshSetup = () => {
       for (const r of p.refused) if (r.kind !== "stale") console.warn(`mesh pull ${p.host}: refused ${r.what}: ${r.message}`);
     }
     // Swarm events go into this host's signed log once it is a member; then every member's log is copied.
-    if (ledger.head(settings.name) !== null || mesh.status().hosts.some((h) => h.name === settings.name)) {
+    // Before the first own entry, take back this host's chain from peers, so a lost database does not fork it.
+    const rec = await ledger.recoverOwnChain();
+    if (!rec.done) console.warn(`log recovery pending: ${rec.failed.join("; ")}`);
+    else if (rec.appended) console.log(`log recovery: ${rec.appended} own entries restored from peers`);
+    if (ledger.writable() === null) {
       try { ledger.mirrorSwarm((after, limit) => swarm.events(after, limit)); } catch (e) { console.warn(`log mirror: ${e instanceof Error ? e.message : String(e)}`); }
     }
     for (const p of await ledger.pullOnce()) {

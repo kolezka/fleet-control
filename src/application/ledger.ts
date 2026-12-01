@@ -3,12 +3,19 @@
 // signature, member key, and link to the previous entry. Swarm events are mirrored into the own chain, and
 // operator-signed gate decisions are applied to a run held here and logged, so their proof travels with the log.
 import { acceptGate, checkLink, GENESIS, parseEntry, type GateDecision, type Head, type LogEntry } from "../domain/ledger.ts";
-import { MeshError, type Membership, type Signed } from "../domain/mesh.ts";
+import { keyForEntry, MeshError, type Membership, type Signed } from "../domain/mesh.ts";
+import { createHash } from "node:crypto";
 import { verifySigned, type Signer } from "../data/host-key.ts";
 import { entryHash, type LedgerStore } from "../data/ledger.ts";
 import type { SwarmEvent } from "../data/swarm.ts";
 
 export const PAGE = 200;
+// A page is cut at this many bytes (at least one entry), well under the 1 MiB a peer fetch accepts.
+export const PAGE_BYTES = 512 * 1024;
+// Swarm event text whose JSON form is longer than this is kept as an excerpt plus the sha256 of the whole,
+// so a long plan or escaped evidence never makes an entry too big to log and stalls the mirror.
+const EVENT_DETAIL_BYTES = 8 * 1024;
+const jsonBytes = (s: string) => Buffer.byteLength(JSON.stringify(s), "utf8");
 export type FetchEntries = (url: string) => Promise<unknown>;
 export type LedgerReceived = { appended: number; held: number; refused: { what: string; kind: string; message: string }[] };
 export type PullOutcome = { peer: string; ok: boolean; error: string } & LedgerReceived;
@@ -25,25 +32,55 @@ export function ledgerUseCases(deps: {
   const now = deps.now ?? (() => new Date());
   const memberKey = (host: string) => deps.membership()?.hosts.find((h) => h.name === host)?.key;
 
-  const append = (type: string, data: unknown): Signed<LogEntry> => {
-    if (memberKey(self.name) !== self.signer.publicKey) throw new MeshError("forbidden", `${self.name} is not a member under this key; not writing to the log`);
+  // Writing needs membership under this key, and after a lost database the own chain must be rebuilt from
+  // peers first (or the operator must accept a new chain), or the host would fork its own history.
+  const writable = (): string | null => {
+    if (memberKey(self.name) !== self.signer.publicKey) return `${self.name} is not a member under this key; not writing to the log`;
+    if (store.cursor("own-chain-ready") !== 1) return `${self.name} has not recovered its own log from peers yet; not writing to the log`;
+    return null;
+  };
+  const append = (type: string, data: unknown, after?: () => void): Signed<LogEntry> => {
+    const why = writable();
+    if (why) throw new MeshError("forbidden", why);
     return store.appendOwn(self.name, (head) => {
       const body = parseEntry({ kind: "entry", host: self.name, seq: (head?.seq ?? 0) + 1, prev: head?.hash ?? GENESIS, at: now().toISOString(), type, data });
       return { doc: self.signer.sign(body), hash: entryHash(body) };
-    });
+    }, after);
   };
 
   const receiveOne = (doc: unknown): "append" | "have" => {
     const signed = verifySigned(doc);
     const entry = parseEntry(signed.body);
-    if (entry.host === self.name) {
-      // Our own chain comes back from peers; accept only an exact copy of what we hold.
-      const held = store.held(entry.host, entry.seq);
-      if (held && held.hash === entryHash(entry)) return "have";
-      throw new MeshError("forbidden", `peer offered ${self.name}#${entry.seq}, which this host did not write`);
-    }
     const hash = entryHash(entry);
-    return store.put({ ...signed, body: entry }, hash, (head, held) => checkLink(head, held, entry, hash, signed.signer, memberKey(entry.host)));
+    // Our own chain comes back from peers. Before recovery is done, a correctly signed, correctly linked copy
+    // rebuilds it; after that, only exact copies of what we hold are accepted.
+    if (entry.host === self.name && store.cursor("own-chain-ready") === 1) {
+      const held = store.held(entry.host, entry.seq);
+      if (held && held.hash === hash) return "have";
+      throw new MeshError("fork", `peer offered ${self.name}#${entry.seq}, which differs from what this host wrote`);
+    }
+    return store.put({ ...signed, body: entry }, hash, (head, held) => checkLink(head, held, entry, hash, signed.signer, keyForEntry(deps.membership(), entry.host, entry.seq)));
+  };
+
+  // Pulls one host's chain from one peer, from where our copy ends. Throws on a fetch or page format failure.
+  const pullHost = async (peerUrl: string, host: string, maxPages: number): Promise<LedgerReceived> => {
+    const out: LedgerReceived = { appended: 0, held: 0, refused: [] };
+    for (let page = 0; page < maxPages; page++) {
+      const after = store.head(host)?.seq ?? 0;
+      const body = (await deps.fetchEntries(new URL(`api/ledger/entries?host=${encodeURIComponent(host)}&after=${after}&limit=${PAGE}`, peerUrl).href)) as { entries?: unknown; more?: unknown } | null;
+      if (!body || !Array.isArray(body.entries) || body.entries.length > PAGE || typeof body.more !== "boolean") throw new Error("malformed entries page");
+      const r = receive(body.entries);
+      out.appended += r.appended; out.held += r.held; out.refused.push(...r.refused);
+      if (r.refused.length || !body.more || !body.entries.length) break;
+    }
+    return out;
+  };
+
+  const bounded = (e: SwarmEvent): SwarmEvent | (SwarmEvent & { detailSha256: string; detailChars: number }) => {
+    if (jsonBytes(e.detail) <= EVENT_DETAIL_BYTES) return e;
+    let excerpt = e.detail.slice(0, EVENT_DETAIL_BYTES);
+    while (jsonBytes(excerpt) > EVENT_DETAIL_BYTES) excerpt = excerpt.slice(0, Math.floor(excerpt.length / 2));
+    return { ...e, detail: excerpt, detailSha256: createHash("sha256").update(e.detail).digest("hex"), detailChars: e.detail.length };
   };
 
   const receive = (docs: unknown[]): LedgerReceived => {
@@ -66,7 +103,27 @@ export function ledgerUseCases(deps: {
 
     head: (host: string): Head | null => store.head(host),
     heads: (): Head[] => store.heads(),
-    entries: (host: string, afterSeq: number, limit = PAGE) => store.entriesAfter(host, Math.max(0, afterSeq), Math.min(Math.max(1, limit), PAGE)),
+    writable,
+    entries: (host: string, afterSeq: number, limit = PAGE) => store.entriesAfter(host, Math.max(0, afterSeq), Math.min(Math.max(1, limit), PAGE), PAGE_BYTES),
+
+    // Recovery of the own chain at start. Asks every peer for this host's entries and keeps the longest
+    // correctly signed, linked chain. It is done when every peer answered; a peer that is down keeps it open,
+    // since that peer may hold the longest copy. The operator can end it with acceptOwnChain.
+    async recoverOwnChain(): Promise<{ done: boolean; appended: number; failed: string[] }> {
+      if (store.cursor("own-chain-ready") === 1) return { done: true, appended: 0, failed: [] };
+      const m = deps.membership();
+      if (!m || memberKey(self.name) !== self.signer.publicKey) return { done: false, appended: 0, failed: ["not a member under this key"] };
+      const failed: string[] = [];
+      let appended = 0;
+      for (const peer of m.hosts.filter((h) => h.name !== self.name)) {
+        try { appended += (await pullHost(peer.url, self.name, 20)).appended; } catch (e) { failed.push(`${peer.name}: ${e instanceof Error ? e.message : String(e)}`); }
+      }
+      if (failed.length) return { done: false, appended, failed };
+      store.setCursor("own-chain-ready", 1);
+      return { done: true, appended, failed };
+    },
+    // The operator's call when a peer that may hold this host's chain is gone for good.
+    acceptOwnChain: () => store.setCursor("own-chain-ready", 1),
 
     // Mirrors swarm events written since the last mirror into the own chain, one entry per event.
     // Bounded per call, so a cursor that stops moving cannot spin the gossip round forever.
@@ -75,8 +132,7 @@ export function ledgerUseCases(deps: {
       for (let page = 0; page < maxPages; page++) {
         const batch = events(store.cursor("swarm"), PAGE);
         for (const e of batch) {
-          append("swarm.event", e);
-          store.setCursor("swarm", e.seq);
+          append("swarm.event", bounded(e), () => store.setCursor("swarm", e.seq));
           n++;
         }
         if (batch.length < PAGE) return n;
@@ -87,35 +143,31 @@ export function ledgerUseCases(deps: {
     // Checks an operator-signed gate decision. The caller applies it to the run; the signed copy is logged.
     checkGate(doc: unknown): { decision: GateDecision; signed: Signed<unknown> } {
       const signed = verifySigned(doc);
-      return { decision: acceptGate(signed, deps.operatorKey), signed };
+      return { decision: acceptGate(signed, deps.operatorKey, self.name, now()), signed };
     },
     logGate: (signed: Signed<unknown>, outcome: string) => append("swarm.gate", { decision: signed, outcome }),
 
-    // One replication round: from each other member, every member's chain after our copy, a page at a time.
+    // One replication round: from each other member, every other host's chain (members and retired hosts)
+    // after our copy, a page at a time. Peers are asked one after another, so a later peer sees what an
+    // earlier one already gave. One host's failure does not skip the rest.
     async pullOnce(maxPages = 20): Promise<PullOutcome[]> {
       const m = deps.membership();
       if (!m) return [];
-      const peers = m.hosts.filter((h) => h.name !== self.name);
-      return Promise.all(peers.map(async (peer): Promise<PullOutcome> => {
+      const names = [...m.hosts.map((h) => h.name), ...(m.retired ?? []).map((r) => r.name)].filter((n) => n !== self.name);
+      const results: PullOutcome[] = [];
+      for (const peer of m.hosts.filter((h) => h.name !== self.name)) {
         const out: PullOutcome = { peer: peer.name, ok: true, error: "", appended: 0, held: 0, refused: [] };
-        for (const h of m.hosts) {
-          if (h.name === self.name) continue;
-          for (let page = 0; page < maxPages; page++) {
-            const after = store.head(h.name)?.seq ?? 0;
-            let body: { entries?: unknown };
-            try {
-              body = (await deps.fetchEntries(new URL(`api/ledger/entries?host=${encodeURIComponent(h.name)}&after=${after}&limit=${PAGE}`, peer.url).href)) as { entries?: unknown };
-            } catch (e) {
-              return { ...out, ok: false, error: e instanceof Error ? e.message : String(e) };
-            }
-            if (!body || !Array.isArray(body.entries) || body.entries.length > PAGE) return { ...out, ok: false, error: "malformed entries page" };
-            const r = receive(body.entries);
+        const errors: string[] = [];
+        for (const name of names) {
+          try {
+            const r = await pullHost(peer.url, name, maxPages);
             out.appended += r.appended; out.held += r.held; out.refused.push(...r.refused);
-            if (r.refused.length || body.entries.length < PAGE) break;
-          }
+          } catch (e) { errors.push(`${name}: ${e instanceof Error ? e.message : String(e)}`); }
         }
-        return out;
-      }));
+        if (errors.length) { out.ok = false; out.error = errors.join("; "); }
+        results.push(out);
+      }
+      return results;
     },
   };
 }

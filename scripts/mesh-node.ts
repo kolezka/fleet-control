@@ -56,7 +56,10 @@ const round = async () => {
     for (const r of p.refused) if (r.kind !== "stale") console.warn(`pull ${p.host}: refused ${r.what}: ${r.message}`);
     if (p.accepted.length) console.log(`pull ${p.host}: ${p.accepted.join(", ")}`);
   }
-  if (mesh.status().hosts.some((h) => h.name === settings.name)) {
+  const rec = await ledger.recoverOwnChain();
+  if (!rec.done) console.warn(`log recovery pending: ${rec.failed.join("; ")}`);
+  else if (rec.appended) console.log(`log recovery: ${rec.appended} own entries restored`);
+  if (ledger.writable() === null) {
     try { const n = ledger.mirrorSwarm((after, limit) => swarm.events(after, limit)); if (n) console.log(`log: mirrored ${n} swarm events`); } catch (e) { console.warn(`log mirror: ${e instanceof Error ? e.message : String(e)}`); }
   }
   for (const p of await ledger.pullOnce()) {

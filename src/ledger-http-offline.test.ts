@@ -35,6 +35,7 @@ function start(name: string): Host {
   const mesh = meshUseCases({ store: new MeshStore(db), operatorKey: operatorKey.publicKey, self: { name, signer }, describe: () => ({ harnesses: [], models: [], maxAgents: 1, runningAgents: 0 }), fetchSnapshot: fetchJson });
   const ledger = ledgerUseCases({ store: new LedgerStore(db), membership: () => mesh.membership(), operatorKey: operatorKey.publicKey, self: { name, signer }, fetchEntries: fetchJson });
   const swarm = swarmUseCases(new SwarmStore(db));
+  ledger.acceptOwnChain();
   const auth = new Auth(parseTokens(Object.entries(TOKENS).map(([role, t]) => tokenLine(`${role}-1`, t, role as "operator")).join("\n")));
   const server = serve({ fleet, store, control: { commands, deliverer: new Deliverer(commands, async () => ({ exitCode: 0, stdout: "", stderr: "" })), mesh, ledger, swarm } }, 0, { auth });
   const h = { name, signer, mesh, ledger, swarm, server };
@@ -65,12 +66,23 @@ test("swarm events go into the host's signed log and the other host copies them 
   expect(b.ledger.head("ws4")).toEqual(a.ledger.head("ws4"));
   const heads = await fetch(`${b.server.url}api/ledger/heads`, { headers: { authorization: `Bearer ${TOKENS.viewer}` } });
   expect(((await heads.json()) as { heads: unknown[] }).heads).toEqual([a.ledger.head("ws4")]);
+  const page = await fetch(`${b.server.url}api/ledger/entries?host=ws4&after=0&limit=1`, { headers: { authorization: `Bearer ${TOKENS.viewer}` } });
+  expect(await page.json()).toMatchObject({ more: true });
   expect((await fetch(`${b.server.url}api/ledger/entries?host=ws4&after=-1`, { headers: { authorization: `Bearer ${TOKENS.viewer}` } })).status).toBe(400);
 });
 
 test("a gate decision counts by the operator key's signature, not by the token that delivers it", async () => {
   const run = a.swarm.inspect("r1").run;
-  const decision = { kind: "gate", runId: "r1", move: "stop", expectedState: run.state, expectedRevision: run.revision, issuedAt: new Date().toISOString(), note: "drill" };
+  const t = Date.now();
+  const decision = { kind: "gate", host: "ws4", runId: "r1", move: "stop", expectedState: run.state, expectedRevision: run.revision, issuedAt: new Date(t - 1000).toISOString(), expiresAt: new Date(t + 600_000).toISOString(), note: "drill" };
+  // Signed for another host: the same run id there must not move.
+  expect((await gate(a, TOKENS.agent, operatorKey.sign({ ...decision, host: "ws15" }))).status).toBe(403);
+  // A host that cannot log the decision refuses it before moving the run.
+  const real = a.ledger.writable;
+  a.ledger.writable = () => "test: log not writable";
+  expect((await gate(a, TOKENS.agent, operatorKey.sign(decision))).status).toBe(503);
+  a.ledger.writable = real;
+  expect(a.swarm.inspect("r1").run.revision).toBe(run.revision);
   expect((await gate(a, TOKENS.viewer, operatorKey.sign(decision))).status).toBe(403);
   const forged = await gate(a, TOKENS.agent, intruder.sign(decision));
   expect(forged.status).toBe(403);
@@ -82,7 +94,7 @@ test("a gate decision counts by the operator key's signature, not by the token t
   expect(((await ok.json()) as { run: { state: string } }).run.state).toBe("stopped");
   // Replaying the same signed decision is stale: the run moved past the revision it names.
   expect((await gate(a, TOKENS.agent, operatorKey.sign(decision))).status).toBe(409);
-  const logged = a.ledger.entries("ws4", before, 10).find((e) => e.body.type === "swarm.gate")!;
+  const logged = a.ledger.entries("ws4", before, 10).entries.find((e) => e.body.type === "swarm.gate")!;
   expect((logged.body.data as { decision: { signer: string } }).decision.signer).toBe(operatorKey.publicKey);
   expect((await b.ledger.pullOnce())[0]).toMatchObject({ ok: true, refused: [] });
   expect(b.ledger.head("ws4")).toEqual(a.ledger.head("ws4"));

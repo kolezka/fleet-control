@@ -2,7 +2,7 @@
 // caller, which passes the verified signer key. A document is trusted for what its signer may say, nothing more.
 
 export class MeshError extends Error {
-  constructor(readonly kind: "invalid" | "signature" | "stale" | "forbidden", message: string) {
+  constructor(readonly kind: "invalid" | "signature" | "stale" | "forbidden" | "fork", message: string) {
     super(message);
   }
 }
@@ -22,9 +22,14 @@ const onlyKeys = (o: Record<string, unknown>, keys: string[], what: string) => {
 const NAME = /^[A-Za-z0-9._-]{1,64}$/;
 export const isKey = (k: unknown): k is string => typeof k === "string" && KEY.test(k);
 
-export type MemberHost = { name: string; key: string; url: string };
+// `history` lists keys a host used before its current one, each valid for its log entries up to untilSeq,
+// so a re-keyed host's earlier log stays checkable by hosts that join later.
+export type KeySpan = { key: string; untilSeq: number };
+export type MemberHost = { name: string; key: string; url: string; history?: KeySpan[] };
+// A host taken out of the mesh. Its log up to its last seq stays readable and checkable; it writes nothing new.
+export type RetiredHost = { name: string; history: KeySpan[] };
 // Signed by the operator key. A newer version replaces the older one everywhere; an older one is ignored.
-export type Membership = { kind: "membership"; version: number; issuedAt: string; hosts: MemberHost[] };
+export type Membership = { kind: "membership"; version: number; issuedAt: string; hosts: MemberHost[]; retired?: RetiredHost[] };
 // Signed by the host's own key. Says what the host offers now; it lapses at expiresAt and is then unknown.
 export type Capability = {
   kind: "capability"; host: string; seq: number; issuedAt: string; expiresAt: string;
@@ -53,17 +58,41 @@ const strings = (v: unknown) => Array.isArray(v) && v.length <= 64 && v.every((s
 const isoTime = (v: unknown) => typeof v === "string" && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString() === v;
 const count = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 1000;
 
+function parseHistory(v: unknown, what: string, currentKey: unknown): KeySpan[] {
+  if (!Array.isArray(v) || v.length > 16) throw new MeshError("invalid", `${what}: history must list up to 16 keys`);
+  let last = 0;
+  return v.map((s: Record<string, unknown>) => {
+    if (!s || typeof s !== "object") throw new MeshError("invalid", `${what}: history entry is not an object`);
+    onlyKeys(s, ["key", "untilSeq"], `${what} history`);
+    if (!isKey(s.key) || s.key === currentKey) throw new MeshError("invalid", `${what}: history key is not a valid earlier key`);
+    if (!counter(s.untilSeq) || (s.untilSeq as number) <= last) throw new MeshError("invalid", `${what}: history untilSeq must rise`);
+    last = s.untilSeq as number;
+    return { key: s.key, untilSeq: s.untilSeq as number };
+  });
+}
+
+// The key that may sign host's log entry number seq: an earlier key for the span it covered, else the current
+// member key. A retired host has no current key, so nothing past its last span is accepted.
+export function keyForEntry(membership: Membership | null, host: string, seq: number): string | undefined {
+  if (!membership) return undefined;
+  const member = membership.hosts.find((h) => h.name === host);
+  const history = member?.history ?? membership.retired?.find((r) => r.name === host)?.history ?? [];
+  const span = history.find((s) => seq <= s.untilSeq);
+  if (span) return span.key;
+  return member?.key;
+}
+
 export function parseMembership(v: unknown): Membership {
   const m = v as Record<string, unknown> | null;
   if (!m || m.kind !== "membership") throw new MeshError("invalid", "not a membership document");
-  onlyKeys(m, ["kind", "version", "issuedAt", "hosts"], "membership");
+  onlyKeys(m, ["kind", "version", "issuedAt", "hosts", "retired"], "membership");
   if (!counter(m.version)) throw new MeshError("invalid", `version must be an integer 1..${MAX_COUNTER}`);
   if (!isoTime(m.issuedAt)) throw new MeshError("invalid", "issuedAt must be an ISO time");
   if (!Array.isArray(m.hosts) || m.hosts.length === 0 || m.hosts.length > 64) throw new MeshError("invalid", "hosts must list 1 to 64 hosts");
   const names = new Set<string>(), keys = new Set<string>();
   const hosts = m.hosts.map((h: Record<string, unknown>) => {
     if (!h || typeof h !== "object" || typeof h.name !== "string" || !NAME.test(h.name)) throw new MeshError("invalid", "host name is not valid");
-    onlyKeys(h, ["name", "key", "url"], `host ${h.name}`);
+    onlyKeys(h, ["name", "key", "url", "history"], `host ${h.name}`);
     if (!isKey(h.key)) throw new MeshError("invalid", `host ${h.name}: key is not a raw Ed25519 public key`);
     let url: URL;
     try { url = new URL(String(h.url)); } catch { throw new MeshError("invalid", `host ${h.name}: url is not a URL`); }
@@ -72,9 +101,23 @@ export function parseMembership(v: unknown): Membership {
     if (h.url !== url.origin + "/") throw new MeshError("invalid", `host ${h.name}: url must be written as ${url.origin}/`);
     if (names.has(h.name) || keys.has(h.key)) throw new MeshError("invalid", `host ${h.name}: name or key repeated`);
     names.add(h.name); keys.add(h.key);
-    return { name: h.name, key: h.key, url: url.origin + "/" };
+    const history = h.history === undefined ? undefined : parseHistory(h.history, `host ${h.name}`, h.key);
+    return { name: h.name, key: h.key, url: url.origin + "/", ...(history ? { history } : {}) };
   });
-  return { kind: "membership", version: m.version, issuedAt: m.issuedAt as string, hosts };
+  let retired: RetiredHost[] | undefined;
+  if (m.retired !== undefined) {
+    if (!Array.isArray(m.retired) || m.retired.length > 64) throw new MeshError("invalid", "retired must list up to 64 hosts");
+    retired = m.retired.map((r: Record<string, unknown>) => {
+      if (!r || typeof r !== "object" || typeof r.name !== "string" || !NAME.test(r.name)) throw new MeshError("invalid", "retired host name is not valid");
+      onlyKeys(r, ["name", "history"], `retired host ${r.name}`);
+      if (names.has(r.name)) throw new MeshError("invalid", `host ${r.name} is both a member and retired`);
+      names.add(r.name);
+      const history = parseHistory(r.history, `retired host ${r.name}`, null);
+      if (!history.length) throw new MeshError("invalid", `retired host ${r.name} needs at least one key`);
+      return { name: r.name, history };
+    });
+  }
+  return { kind: "membership", version: m.version, issuedAt: m.issuedAt as string, hosts, ...(retired ? { retired } : {}) };
 }
 
 // Takes a membership whose signature the caller verified as made by `signer`.

@@ -112,7 +112,7 @@ function swarmError(e: unknown): Response {
   if (e instanceof SwarmError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: swarmStatus[e.kind] });
   return commandError(e);
 }
-const meshStatus: Record<MeshError["kind"], number> = { invalid: 400, signature: 400, stale: 409, forbidden: 403 };
+const meshStatus: Record<MeshError["kind"], number> = { invalid: 400, signature: 400, stale: 409, forbidden: 403, fork: 409 };
 const noLedger = () => Response.json({ error: { kind: "unavailable", message: "signed log not configured on this host" } }, { status: 503 });
 const noMesh = () => Response.json({ error: { kind: "unavailable", message: "mesh not configured on this host" } }, { status: 503 });
 const noSwarm = () => Response.json({ error: { kind: "unavailable", message: "swarm runs not configured" } }, { status: 503 });
@@ -416,7 +416,7 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
           if (!/^[A-Za-z0-9._-]{1,64}$/.test(host) || !Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1) {
             return Response.json({ error: { kind: "invalid", message: "host, after and limit must be a host name and non-negative integers" } }, { status: 400 });
           }
-          return Response.json({ entries: ledger.entries(host, after, limit) }, { headers: { "cache-control": "no-store" } });
+          return Response.json(ledger.entries(host, after, limit), { headers: { "cache-control": "no-store" } });
         }),
       },
       // A gate decision signed by the operator key. The signature is the authority, so any host holding the run
@@ -431,8 +431,12 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
             requirePermission(who ?? undefined, "write");
             const { decision, signed } = ledger.checkGate(await req.json());
             if (decision.runId !== req.params.id) return Response.json({ error: { kind: "invalid", message: "decision is for another run" } }, { status: 400 });
-            const run = swarm.answerGate({ kind: "operator", name: `operator key via ${who?.name ?? "loopback"}` }, decision.runId, decision.move, { state: decision.expectedState, revision: decision.expectedRevision }, decision.note);
-            ledger.logGate(signed, `${decision.move} applied at revision ${decision.expectedRevision}`);
+            // Refuse before moving anything when the decision could not be logged; then move and log together.
+            const why = ledger.writable();
+            if (why) return Response.json({ error: { kind: "unavailable", message: why } }, { status: 503 });
+            const key = `${signed.signer.slice(0, 8)}… sig ${signed.sig.slice(0, 8)}…`;
+            const run = swarm.answerGate({ kind: "operator", name: `operator key ${key} via ${who?.name ?? "loopback"}` }, decision.runId, decision.move, { state: decision.expectedState, revision: decision.expectedRevision }, decision.note,
+              () => { ledger.logGate(signed, `${decision.move} applied at revision ${decision.expectedRevision}`); });
             return Response.json(run);
           } catch (e) {
             if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });

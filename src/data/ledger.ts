@@ -36,17 +36,29 @@ export class LedgerStore {
   }
 
   // Builds the next own entry from the current head and stores it, in one transaction.
-  appendOwn(host: string, make: (head: Head | null) => { doc: Signed<LogEntry>; hash: string }): Signed<LogEntry> {
-    return this.db.transaction(() => {
+  // `after` runs in the same transaction (a cursor move), so a crash cannot store one without the other.
+  // Called inside another transaction on the same database, it joins it as a savepoint.
+  appendOwn(host: string, make: (head: Head | null) => { doc: Signed<LogEntry>; hash: string }, after?: () => void): Signed<LogEntry> {
+    const run = this.db.transaction(() => {
       const { doc, hash } = make(this.head(host));
       this.db.query("INSERT INTO ledger_entries (host, seq, hash, doc) VALUES (?, ?, ?, ?)").run(host, doc.body.seq, hash, JSON.stringify(doc));
+      after?.();
       return doc;
-    }).immediate();
+    });
+    return this.db.inTransaction ? run() : run.immediate();
   }
 
-  entriesAfter(host: string, afterSeq: number, limit: number): Signed<LogEntry>[] {
-    return this.db.query<{ doc: string }, [string, number, number]>("SELECT doc FROM ledger_entries WHERE host = ? AND seq > ? ORDER BY seq LIMIT ?")
-      .all(host, afterSeq, limit).map((r) => JSON.parse(r.doc));
+  // Entries after afterSeq, at most `limit` and about `maxBytes` (always at least one), and whether more follow.
+  entriesAfter(host: string, afterSeq: number, limit: number, maxBytes = Number.MAX_SAFE_INTEGER): { entries: Signed<LogEntry>[]; more: boolean } {
+    const rows = this.db.query<{ doc: string }, [string, number, number]>("SELECT doc FROM ledger_entries WHERE host = ? AND seq > ? ORDER BY seq LIMIT ?").all(host, afterSeq, limit + 1);
+    const entries: Signed<LogEntry>[] = [];
+    let bytes = 0;
+    for (const r of rows.slice(0, limit)) {
+      bytes += Buffer.byteLength(r.doc, "utf8");
+      if (entries.length && bytes > maxBytes) return { entries, more: true };
+      entries.push(JSON.parse(r.doc));
+    }
+    return { entries, more: rows.length > limit };
   }
 
   cursor(name: string): number {
