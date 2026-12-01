@@ -35,6 +35,11 @@ import {
 export type AgentCredential = { agent: string; incarnation: string; token: string };
 // `via` is the authenticated principal that carried an agent's call; it is logged next to the agent name.
 export type SwarmCaller = { kind: "operator"; name: string } | { kind: "agent"; role: Exclude<ActorRole, "operator">; credential: AgentCredential; via?: string };
+// Gate moves a person answers. Coordinator and reviewer moves never go through answerGate.
+export const GATE_MOVES = ["approve_decomposition", "reject_decomposition", "approve", "reject", "stop"] as const;
+export type GateMove = (typeof GATE_MOVES)[number];
+export const isGateMove = (m: string): m is GateMove => (GATE_MOVES as readonly string[]).includes(m);
+
 export type RunView = { run: SwarmRun; units: WorkUnit[]; ready: string[] };
 
 const AGENT_NAME = /^[A-Za-z0-9._-]{1,64}$/;
@@ -76,13 +81,13 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
   };
   const view = (runId: string): RunView => {
     const run = store.run(runId);
-    if (!run) throw new SwarmError("invalid", `run ${runId} not found`);
+    if (!run) throw new SwarmError("not_found", `run ${runId} not found`);
     const units = store.units(runId);
     return { run, units, ready: readyUnits(units).map((u) => u.id) };
   };
   const unitIn = (units: WorkUnit[], id: string) => {
     const u = units.find((x) => x.id === id);
-    if (!u) throw new SwarmError("invalid", `unit ${id} not found`);
+    if (!u) throw new SwarmError("not_found", `unit ${id} not found`);
     return u;
   };
 
@@ -168,14 +173,15 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
       return view(runId);
     },
 
-    move(caller: SwarmCaller, runId: string, move: RunMove, epoch: number | null, note = "", expectedState?: string): RunView {
+    move(caller: SwarmCaller, runId: string, move: RunMove, epoch: number | null, note = "", expected?: { state: string; revision: number }): RunView {
       if (move === "propose_decomposition") throw new SwarmError("invalid", "use proposeDecomposition");
       store.write((tx) => {
         const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
-        // A gate answer from a page is bound to the state the page showed; a run that moved on refuses it.
-        if (expectedState !== undefined && run.state !== expectedState) throw new SwarmError("state", `run is ${run.state}, not ${expectedState}; reload before answering`);
+        // A gate answer from a page is bound to the exact run the page showed. Any change since, even one that
+        // came back to the same state (rejected, then a new plan or result), refuses it.
+        if (expected && (run.state !== expected.state || run.revision !== expected.revision)) throw new SwarmError("state", `run is ${run.state} at revision ${run.revision}, not ${expected.state} at ${expected.revision}; reload before answering`);
         const next = moveRun(run, actor, epoch, move, at, units);
         // Rejecting the decomposition drops the proposed units so the coordinator can propose again.
         if (move === "reject_decomposition") {
@@ -198,9 +204,12 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
       return view(runId);
     },
 
-    // The operator's gate answer from the web page. Same rules as move, plus the expected-state check.
-    answerGate(caller: SwarmCaller & { kind: "operator" }, runId: string, move: "approve_decomposition" | "reject_decomposition" | "approve" | "reject" | "stop", expectedState: string, note = ""): RunView {
-      return api.move(caller, runId, move, null, note, expectedState);
+    // The operator's gate answer from a page. Only the human gate moves, bound to the run revision shown.
+    answerGate(caller: SwarmCaller, runId: string, move: string, expected: { state: string; revision: number }, note = ""): RunView {
+      if (caller.kind !== "operator") throw new SwarmError("forbidden", "only the operator answers gates");
+      if (!isGateMove(move)) throw new SwarmError("invalid", `move must be one of ${GATE_MOVES.join(", ")}`);
+      if (!Number.isInteger(expected.revision) || expected.revision < 1) throw new SwarmError("invalid", "expected revision must be a positive integer");
+      return api.move(caller, runId, move, null, note, expected);
     },
 
     assign(caller: SwarmCaller, runId: string, unitId: string, epoch: number | null, input: AssignInput): RunView {
@@ -320,6 +329,8 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
 
     inspect: (runId: string) => view(runId),
     list: (limit = 100) => store.runs(limit),
+    count: () => store.runCount(),
+    recentEvents: (runId: string, limit: number) => store.recentEvents(runId, limit),
     events: (afterSeq: number, limit: number, runId?: string) => store.eventsAfter(afterSeq, limit, runId),
   };
   return api;

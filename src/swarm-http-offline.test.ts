@@ -51,18 +51,27 @@ test("any signed-in token reads runs and a run view with its events; none carrie
   expect(view.units.map((u) => u.id)).toEqual(["u1"]);
   expect(view.events.map((e) => e.kind)).toContain("decomposition_proposed");
   expect(text).not.toContain(coordToken);
+  expect(text).not.toContain(new Bun.CryptoHasher("sha256").update(coordToken).digest("hex"));
   expect((await get("api/swarm/runs/nope", TOKENS.viewer)).status).toBe(404);
+  // The view carries the newest 50 events, not the first 50.
+  for (let i = 0; i < 60; i++) swarm.recordSpend({ kind: "operator", name: "t" }, "r1", null, 0, `spend-${i}`);
+  const many = (await (await get("api/swarm/runs/r1", TOKENS.viewer)).json()) as { events: { detail: string }[] };
+  expect(many.events.length).toBe(50);
+  expect(many.events.at(-1)!.detail).toContain("spend-59");
   expect((await fetch(`${server.url}api/swarm/runs`)).status).toBe(401);
 });
 
 test("only an operator on the same origin answers a gate, and only for the state the page showed", async () => {
-  const answer = { move: "approve_decomposition", expectedState: "awaiting_decomposition_gate", note: "looks right" };
+  const answer = { move: "approve_decomposition", expectedState: "awaiting_decomposition_gate", expectedRevision: swarm.inspect("r1").run.revision, note: "looks right" };
+  expect((await gate(TOKENS.operator, { ...answer, expectedRevision: answer.expectedRevision - 1 })).status).toBe(409);
   expect((await gate(TOKENS.viewer, answer)).status).toBe(403);
   expect((await gate(TOKENS.agent, answer)).status).toBe(403);
   expect((await gate(TOKENS.operator, answer, null)).status).toBe(403);
   expect((await gate(TOKENS.operator, answer, "https://evil.example")).status).toBe(403);
   expect((await gate(TOKENS.operator, { ...answer, move: "review_passed" })).status).toBe(400);
-  expect((await gate(TOKENS.operator, { move: "approve_decomposition" })).status).toBe(400);
+  const missing = await gate(TOKENS.operator, { move: "approve_decomposition", expectedState: "awaiting_decomposition_gate" });
+  expect(missing.status).toBe(400);
+  expect(((await missing.json()) as { error: { message: string } }).error.message).toBe("move, expectedState and expectedRevision are required");
   expect((await gate(TOKENS.operator, { ...answer, expectedState: "decomposing" })).status).toBe(409);
   expect(swarm.inspect("r1").run.state).toBe("awaiting_decomposition_gate");
 

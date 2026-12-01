@@ -70,9 +70,11 @@ export type SwarmRun = {
   overBudget: boolean;
   // Distinct agent names that ever held a lease in this run, coordinator included.
   agents: string[];
+  // Goes up on every stored change, so a page answer can be bound to exactly the run it showed.
+  revision: number;
 };
 
-export type SwarmErrorKind = "invalid" | "stale_epoch" | "lease_expired" | "forbidden" | "budget" | "state";
+export type SwarmErrorKind = "invalid" | "not_found" | "stale_epoch" | "lease_expired" | "forbidden" | "budget" | "state";
 export class SwarmError extends Error {
   constructor(readonly kind: SwarmErrorKind, message: string) {
     super(message);
@@ -148,7 +150,7 @@ export function assignUnit(run: SwarmRun, units: WorkUnit[], unitId: string, act
   requireCoordinator(run, actor, coordEpoch, now);
   if (run.state !== "running") throw new SwarmError("state", `run ${run.id} is ${run.state}, not running`);
   const unit = units.find((u) => u.id === unitId);
-  if (!unit) throw new SwarmError("invalid", `unit ${unitId} not found`);
+  if (!unit) throw new SwarmError("not_found", `unit ${unitId} not found`);
   requireSameRun(run, unit);
   if (unit.state !== "offered" && unit.state !== "outcome_unknown") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}`);
   // Work would disqualify the named reviewer; the coordinator must not be able to do that silently.
@@ -412,5 +414,5 @@ export function newRun(id: string, task: Task, now: Date, coordinatorAgent: stri
   if (reviewer !== null && (!ID.test(reviewer) || reviewer === coordinatorAgent)) throw new SwarmError("invalid", "the reviewer must be a valid name other than the coordinator");
   if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(task.repository)) throw new SwarmError("invalid", "repository must be a https://github.com/<owner>/<repo> URL");
   if (!COMMIT.test(task.baseCommit)) throw new SwarmError("invalid", "base commit must be a full 40-character hex id");
-  return { id, task: { ...task, limits: validateLimits(task.limits) }, state: "decomposing", frozenFrom: null, coordinatorAgent, reviewer, coordinator: null, coordinatorEpoch: 0, startedAt: iso(now), spentUsd: 0, overBudget: false, agents: [] };
+  return { id, task: { ...task, limits: validateLimits(task.limits) }, state: "decomposing", frozenFrom: null, coordinatorAgent, reviewer, coordinator: null, coordinatorEpoch: 0, startedAt: iso(now), spentUsd: 0, overBudget: false, agents: [], revision: 1 };
 }

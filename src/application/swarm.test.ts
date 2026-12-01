@@ -213,11 +213,52 @@ describe("swarm use cases over SQLite", () => {
     const coord = s.agent("coordinator", "coord");
     s.uc.createRun(op, { runId: "r1", task, coordinator: "coord" });
     s.uc.claimCoordinator(coord, "r1", 600);
-    expect(kind(() => s.uc.answerGate(op, "r1", "approve_decomposition", "awaiting_decomposition_gate"))).toBe("state");
+    const shown = s.uc.inspect("r1").run.revision;
+    expect(kind(() => s.uc.answerGate(op, "r1", "approve_decomposition", { state: "awaiting_decomposition_gate", revision: shown }))).toBe("state");
     s.uc.proposeDecomposition(coord, "r1", 1, [{ id: "u1", title: "a", ownedPaths: ["a"], dependsOn: [], verify: "t" }]);
-    expect(kind(() => s.uc.answerGate(op, "r1", "stop", "decomposing"))).toBe("state");
+    expect(kind(() => s.uc.answerGate(op, "r1", "stop", { state: "decomposing", revision: shown }))).toBe("state");
     expect(s.uc.inspect("r1").run.state).toBe("awaiting_decomposition_gate");
-    expect(s.uc.answerGate(op, "r1", "approve_decomposition", "awaiting_decomposition_gate").run.state).toBe("running");
+    const now = s.uc.inspect("r1").run.revision;
+    expect(s.uc.answerGate(op, "r1", "approve_decomposition", { state: "awaiting_decomposition_gate", revision: now }).run.state).toBe("running");
+  });
+
+  test("an answer to a plan that was rejected and proposed again is refused, though the state matches", () => {
+    const s = setup();
+    const coord = s.agent("coordinator", "coord");
+    s.uc.createRun(op, { runId: "r1", task, coordinator: "coord" });
+    s.uc.claimCoordinator(coord, "r1", 600);
+    s.uc.proposeDecomposition(coord, "r1", 1, [{ id: "u1", title: "a", ownedPaths: ["a"], dependsOn: [], verify: "t" }]);
+    const pageA = s.uc.inspect("r1").run;
+    const r0 = pageA.revision;
+    s.uc.answerGate(op, "r1", "reject_decomposition", { state: "awaiting_decomposition_gate", revision: r0 });
+    s.uc.proposeDecomposition(coord, "r1", 1, [{ id: "u2", title: "b", ownedPaths: ["b"], dependsOn: [], verify: "t" }]);
+    const again = s.uc.inspect("r1").run;
+    expect(again.state).toBe(pageA.state);
+    expect(again.revision).toBeGreaterThan(r0);
+    expect(kind(() => s.uc.answerGate(op, "r1", "approve_decomposition", { state: pageA.state, revision: r0 }))).toBe("state");
+    expect(s.uc.inspect("r1").run.state).toBe("awaiting_decomposition_gate");
+    // Only gate moves, only the operator, a whole revision.
+    expect(kind(() => s.uc.answerGate(op, "r1", "start_integration", { state: again.state, revision: again.revision }))).toBe("invalid");
+    expect(() => s.uc.answerGate(coord, "r1", "approve_decomposition", { state: again.state, revision: again.revision })).toThrow("only the operator answers gates");
+    // A page that names the right revision but another state is refused too.
+    expect(kind(() => s.uc.answerGate(op, "r1", "approve_decomposition", { state: "running", revision: again.revision }))).toBe("state");
+    expect(kind(() => s.uc.move(op, "nope", "stop", null))).toBe("not_found");
+    expect(kind(() => s.uc.answerGate(op, "r1", "approve_decomposition", { state: again.state, revision: 0 }))).toBe("invalid");
+    expect(kind(() => s.uc.inspect("nope"))).toBe("not_found");
+  });
+
+  test("the run view returns the latest events and the list puts new runs first", () => {
+    const s = setup();
+    s.uc.createRun(op, { runId: "zz-old", task, coordinator: "coord" });
+    s.tick(5);
+    s.uc.createRun(op, { runId: "aa-new", task, coordinator: "coord" });
+    for (let i = 0; i < 1100; i++) s.uc.recordSpend(op, "aa-new", null, 0, `n${i}`);
+    const recent = s.uc.recentEvents("aa-new", 50);
+    expect(recent.length).toBe(50);
+    expect(recent.at(-1)!.detail).toContain("n1099");
+    expect(recent[0]!.seq).toBeLessThan(recent.at(-1)!.seq);
+    expect(s.uc.list(1).map((r) => r.id)).toEqual(["aa-new"]);
+    expect(s.uc.count()).toBe(2);
   });
 
   test("the sweep reaches every open run, not only the first page", () => {

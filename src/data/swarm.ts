@@ -62,18 +62,21 @@ export class SwarmStore {
     const tx: SwarmTx = {
       run: (id) => {
         const row = this.db.query<{ doc: string }, [string]>("SELECT doc FROM swarm_runs WHERE id = ?").get(id);
-        if (!row) throw new SwarmError("invalid", `run ${id} not found`);
+        if (!row) throw new SwarmError("not_found", `run ${id} not found`);
         return JSON.parse(row.doc);
       },
       units: (runId) => this.db.query<{ doc: string }, [string]>("SELECT doc FROM swarm_units WHERE run_id = ? ORDER BY rowid").all(runId).map((r) => JSON.parse(r.doc)),
       unit: (runId, id) => {
         const row = this.db.query<{ doc: string }, [string, string]>("SELECT doc FROM swarm_units WHERE run_id = ? AND id = ?").get(runId, id);
-        if (!row) throw new SwarmError("invalid", `unit ${id} not found in run ${runId}`);
+        if (!row) throw new SwarmError("not_found", `unit ${id} not found in run ${runId}`);
         return JSON.parse(row.doc);
       },
+      // The stored revision, not the caller's copy, decides the next one, so two saves in one transaction both count.
       saveRun: (run) => {
-        const r = this.db.query("UPDATE swarm_runs SET doc = ?, updated_at = ? WHERE id = ?").run(JSON.stringify(run), this.now().toISOString(), run.id);
-        if (r.changes !== 1) throw new SwarmError("invalid", `run ${run.id} not found`);
+        const held = this.db.query<{ doc: string }, [string]>("SELECT doc FROM swarm_runs WHERE id = ?").get(run.id);
+        if (!held) throw new Error(`swarm store: run ${run.id} vanished inside a write`);
+        const revision = ((JSON.parse(held.doc) as SwarmRun).revision ?? 0) + 1;
+        this.db.query("UPDATE swarm_runs SET doc = ?, updated_at = ? WHERE id = ?").run(JSON.stringify({ ...run, revision }), this.now().toISOString(), run.id);
       },
       insertRun: (run) => {
         const exists = this.db.query("SELECT 1 FROM swarm_runs WHERE id = ?").get(run.id);
@@ -82,7 +85,7 @@ export class SwarmStore {
       },
       saveUnit: (unit) => {
         const r = this.db.query("UPDATE swarm_units SET doc = ? WHERE run_id = ? AND id = ?").run(JSON.stringify(unit), unit.runId, unit.id);
-        if (r.changes !== 1) throw new SwarmError("invalid", `unit ${unit.id} not found`);
+        if (r.changes !== 1) throw new Error(`swarm store: unit ${unit.id} vanished inside a write`);
       },
       insertUnit: (unit) => {
         this.db.query("INSERT INTO swarm_units (run_id, id, doc) VALUES (?, ?, ?)").run(unit.runId, unit.id, JSON.stringify(unit));
@@ -99,8 +102,18 @@ export class SwarmStore {
     return row ? JSON.parse(row.doc) : null;
   }
 
+  // Newest first, so a long history never hides a new run.
   runs(limit = 100): SwarmRun[] {
-    return this.db.query<{ doc: string }, [number]>("SELECT doc FROM swarm_runs ORDER BY id LIMIT ?").all(limit).map((r) => JSON.parse(r.doc));
+    return this.db.query<{ doc: string }, [number]>("SELECT doc FROM swarm_runs ORDER BY json_extract(doc, '$.startedAt') DESC, id LIMIT ?").all(limit).map((r) => JSON.parse(r.doc));
+  }
+
+  runCount(): number {
+    return this.db.query<{ n: number }, []>("SELECT count(*) AS n FROM swarm_runs").get()!.n;
+  }
+
+  // The latest `limit` events of a run, oldest first.
+  recentEvents(runId: string, limit: number): SwarmEvent[] {
+    return this.db.query<SwarmEvent, [string, number]>("SELECT seq, run_id AS runId, unit_id AS unitId, kind, actor, detail, at FROM swarm_events WHERE run_id = ? ORDER BY seq DESC LIMIT ?").all(runId, limit).reverse();
   }
 
   units(runId: string): WorkUnit[] {

@@ -106,14 +106,12 @@ function adminError(e: unknown): Response {
   return Response.json({ error: { kind: "unavailable", message } }, { status: 503 });
 }
 const forbidden = () => Response.json({ error: { kind: "forbidden", message: "cross-origin request" } }, { status: 403 });
-const swarmStatus: Record<SwarmError["kind"], number> = { invalid: 400, stale_epoch: 409, lease_expired: 409, forbidden: 403, budget: 409, state: 409 };
+const swarmStatus: Record<SwarmError["kind"], number> = { invalid: 400, not_found: 404, stale_epoch: 409, lease_expired: 409, forbidden: 403, budget: 409, state: 409 };
 function swarmError(e: unknown): Response {
-  if (e instanceof SwarmError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: e.kind === "invalid" && / not found$/.test(e.message) ? 404 : swarmStatus[e.kind] });
+  if (e instanceof SwarmError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: swarmStatus[e.kind] });
   return commandError(e);
 }
 const noSwarm = () => Response.json({ error: { kind: "unavailable", message: "swarm runs not configured" } }, { status: 503 });
-// Gate moves a person may answer from the page. Coordinator and reviewer moves are not offered here.
-const GATE_MOVES = new Set(["approve_decomposition", "reject_decomposition", "approve", "reject", "stop"]);
 const noControl = () => Response.json({ error: { kind: "unavailable", message: "command queue not configured" } }, { status: 503 });
 
 // Writes from a browser must come from a page this service served. MCP clients send no Origin.
@@ -358,7 +356,7 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
         GET: guard(() => {
           const swarm = control?.swarm;
           if (!swarm) return noSwarm();
-          try { return Response.json({ runs: swarm.list(200) }, { headers: { "cache-control": "no-store" } }); } catch (e) { return swarmError(e); }
+          try { return Response.json({ runs: swarm.list(200), total: swarm.count() }, { headers: { "cache-control": "no-store" } }); } catch (e) { return swarmError(e); }
         }),
       },
       "/api/swarm/runs/:id": {
@@ -367,7 +365,7 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
           if (!swarm) return noSwarm();
           try {
             const view = swarm.inspect(req.params.id);
-            const events = swarm.events(0, 1000, req.params.id).slice(-50);
+            const events = swarm.recentEvents(req.params.id, 50);
             return Response.json({ ...view, events }, { headers: { "cache-control": "no-store" } });
           } catch (e) { return swarmError(e); }
         }),
@@ -383,10 +381,9 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
             const body: unknown = await req.json();
             if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: { kind: "invalid", message: "body must be an object" } }, { status: 400 });
             const b = body as Record<string, unknown>;
-            if (typeof b.move !== "string" || !GATE_MOVES.has(b.move)) return Response.json({ error: { kind: "invalid", message: "move must be one of " + [...GATE_MOVES].join(", ") } }, { status: 400 });
-            if (typeof b.expectedState !== "string") return Response.json({ error: { kind: "invalid", message: "expectedState is required" } }, { status: 400 });
+            if (typeof b.move !== "string" || typeof b.expectedState !== "string" || typeof b.expectedRevision !== "number") return Response.json({ error: { kind: "invalid", message: "move, expectedState and expectedRevision are required" } }, { status: 400 });
             const note = typeof b.note === "string" ? b.note.slice(0, 4000) : "";
-            const run = swarm.answerGate({ kind: "operator", name: who?.name ?? "web-ui" }, req.params.id, b.move as "approve", b.expectedState, note);
+            const run = swarm.answerGate({ kind: "operator", name: who?.name ?? "web-ui" }, req.params.id, b.move, { state: b.expectedState, revision: b.expectedRevision }, note);
             return Response.json(run);
           } catch (e) {
             if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
