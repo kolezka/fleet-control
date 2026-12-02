@@ -417,6 +417,16 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
       api.noteDiverged(ev.runId, host, [{ seq, kind: `${ev.kind}${ev.unitId ? ` ${ev.unitId}` : ""}`, detail: String(ev.detail ?? "").slice(0, 300) }]);
     },
 
+    // A gate answer the run refused (stale state or revision, wrong move) is kept in the run's history.
+    // Unknown runs are skipped here so the caller sees the original error, not a second not_found from this note.
+    noteRefusedAnswer(runId: string, by: string, move: string, reason: string): void {
+      if (!store.run(runId)) return;
+      store.write((tx) => {
+        tx.run(runId);
+        tx.event(runId, null, "answer_refused", by, `${move.slice(0, 40)}: ${reason}`.slice(0, 1000));
+      });
+    },
+
     noteDiverged(runId: string, from: string, events: { seq: number; kind: string; detail: string }[]): void {
       store.write((tx) => {
         tx.run(runId);

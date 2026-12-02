@@ -6,6 +6,13 @@ type Target = { file: string; test: string; mutations: Array<[string, string, st
 
 const targets: Target[] = [
   {
+    file: "src/server.ts",
+    test: "src/swarm-http-offline.test.ts",
+    mutations: [
+      ["refused answer not logged", "if (e instanceof SwarmError) swarm.noteRefusedAnswer(", "if (false) swarm.noteRefusedAnswer("],
+    ],
+  },
+  {
     file: "src/application/ledger.ts",
     test: "src/ledger-http-offline.test.ts",
     mutations: [

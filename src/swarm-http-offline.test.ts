@@ -36,8 +36,8 @@ beforeAll(() => {
 afterAll(() => server.stop(true));
 
 const get = (path: string, token: string) => fetch(`${server.url}${path}`, { headers: { authorization: `Bearer ${token}` } });
-const gate = (token: string, body: unknown, origin: string | null = server.url.origin) =>
-  fetch(`${server.url}api/swarm/runs/r1/gate`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...(origin ? { origin } : {}) }, body: JSON.stringify(body) });
+const gate = (token: string, body: unknown, origin: string | null = server.url.origin, runId = "r1") =>
+  fetch(`${server.url}api/swarm/runs/${runId}/gate`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...(origin ? { origin } : {}) }, body: JSON.stringify(body) });
 
 test("any signed-in token reads runs and a run view with its events; none carries an incarnation token", async () => {
   const list = await get("api/swarm/runs", TOKENS.viewer);
@@ -82,4 +82,9 @@ test("only an operator on the same origin answers a gate, and only for the state
   expect(ev.actor).toBe("operator-1");
   // The same answer again is stale now.
   expect((await gate(TOKENS.operator, answer)).status).toBe(409);
+  // Refused answers by the operator stay in the run's history; refusals before the operator check do not.
+  const refused = swarm.events(0, 100, "r1").filter((e) => e.kind === "answer_refused").map((e) => [e.actor, e.detail.split(":")[0]]);
+  expect(refused).toEqual([["operator-1", "approve_decomposition"], ["operator-1", "review_passed"], ["operator-1", "approve_decomposition"], ["operator-1", "approve_decomposition"]]);
+  expect((await gate(TOKENS.operator, answer, server.url.origin, "nope")).status).toBe(404);
+  expect(swarm.events(0, 100, "nope")).toEqual([]);
 });

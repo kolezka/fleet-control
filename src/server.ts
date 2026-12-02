@@ -387,8 +387,12 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
             const b = body as Record<string, unknown>;
             if (typeof b.move !== "string" || typeof b.expectedState !== "string" || typeof b.expectedRevision !== "number") return Response.json({ error: { kind: "invalid", message: "move, expectedState and expectedRevision are required" } }, { status: 400 });
             const note = typeof b.note === "string" ? b.note.slice(0, 4000) : "";
-            const run = swarm.answerGate({ kind: "operator", name: who?.name ?? "web-ui" }, req.params.id, b.move, { state: b.expectedState, revision: b.expectedRevision }, note);
-            return Response.json(run);
+            try {
+              return Response.json(swarm.answerGate({ kind: "operator", name: who?.name ?? "web-ui" }, req.params.id, b.move, { state: b.expectedState, revision: b.expectedRevision }, note));
+            } catch (e) {
+              if (e instanceof SwarmError) swarm.noteRefusedAnswer(req.params.id, who?.name ?? "web-ui", b.move, e.message);
+              throw e;
+            }
           } catch (e) {
             if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
             return swarmError(e);
