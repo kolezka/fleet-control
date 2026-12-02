@@ -37,8 +37,11 @@ async function sh(cwd: string, ...cmd: string[]) {
 
 type AgentResult = { name: string; exit: number; isError: unknown; costUsd: number; turns: unknown; result: string; stderrTail: string };
 
+// Allowed shell commands are matched by prefix, so chained or wrapped commands are denied.
+const SHELL_RULE = "Shell rule: run every command on its own, exactly as named (git ... or the full python path). No &&, ;, |, cd, env variables or redirects. If a command is denied, run it again in that plain form; give up only if the plain form is denied too.";
+
 async function runClaude(name: string, cwd: string, mcpConfig: string, prompt: string, tools: string[], seconds = 1800): Promise<AgentResult> {
-  const p = Bun.spawn([claudeBin, "-p", prompt, "--model", MODEL, "--mcp-config", mcpConfig, "--strict-mcp-config",
+  const p = Bun.spawn([claudeBin, "-p", `${prompt}\n${SHELL_RULE}`, "--model", MODEL, "--mcp-config", mcpConfig, "--strict-mcp-config",
     "--permission-mode", "dontAsk", "--allowedTools", tools.join(","), "--disallowedTools", "WebFetch,WebSearch,Task,NotebookEdit",
     "--output-format", "json", "--max-turns", "120", "--max-budget-usd", String(BUDGET), "--no-session-persistence"],
     { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", USER: process.env.USER ?? "", TERM: "dumb" } });
