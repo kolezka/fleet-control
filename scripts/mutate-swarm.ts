@@ -6,10 +6,33 @@ type Target = { file: string; test: string; mutations: Array<[string, string, st
 
 const targets: Target[] = [
   {
+    file: "src/domain/swarm.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["move events counted as divergence", 'const NOT_DIVERGENT = new Set(["moved", "lease_ended_by_move", "answer_refused"]);', 'const NOT_DIVERGENT = new Set(["moved"]);'],
+    ],
+  },
+  {
+    file: "src/application/ledger.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["unreadable lease taken as ended", "if (lease && !Number.isFinite(leaseEnd)) throw", "if (false) throw"],
+      ["divergence at the move ignored", "if (ev.runId === runId && isDivergentKind(ev.kind)) out.push(", "if (false) out.push("],
+    ],
+  },
+  {
+    file: "src/application/swarm.ts",
+    test: "src/ledger-http-offline.test.ts",
+    mutations: [
+      ["refusal logged on a moved copy", "      if (!run || run.movedTo) return;\n      store.write((tx) => {", "      if (!run) return;\n      store.write((tx) => {"],
+      ["copied late writes ignored", "if (typeof ev.runId !== \"string\" || !isDivergentKind(ev.kind)) return;", "return;"],
+    ],
+  },
+  {
     file: "src/server.ts",
     test: "src/swarm-http-offline.test.ts",
     mutations: [
-      ["refused answer not logged", "if (e instanceof SwarmError) swarm.noteRefusedAnswer(", "if (false) swarm.noteRefusedAnswer("],
+      ["refused answer not logged", "                try { swarm.noteRefusedAnswer(", "                try { void (0 as unknown as typeof swarm.noteRefusedAnswer)("],
     ],
   },
   {
@@ -20,7 +43,7 @@ const targets: Target[] = [
       ["rehome over a later move", "if (m.issuedAt > mark.issuedAt || (m.issuedAt === mark.issuedAt && m.sig >= mark.sig)) throw", "if (false) throw"],
       ["rehome from the wrong host", "if (latest && latest.d.to !== decision.from) throw", "if (false) throw"],
       ["incomplete snapshot accepted", "const complete = data.manifest.count === units.size && data.manifest.digest === unitsDigest(pairs);", "const complete = true;"],
-      ["live coordinator lease ignored", "if (lease && new Date(lease.expiresAt).getTime() + LEASE_SKEW_MS > now().getTime()) throw", "if (false) throw"],
+      ["live coordinator lease ignored", "if (lease && leaseEnd + LEASE_SKEW_MS > now().getTime()) throw", "if (false) throw"],
       ["lease from the move point only", "const lease = (newest ?? found.run).coordinator;", "const lease = found.run.coordinator;"],
       ["no clock skew for the lease", "const LEASE_SKEW_MS = 30_000;", "const LEASE_SKEW_MS = 0;"],
       ["failed move not kept", "      store.setCursor(`${PENDING_MOVE}${entry.host}#${entry.seq}`, 1);\n", "\n"],

@@ -484,12 +484,17 @@ export function adoptRun(run: SwarmRun, units: WorkUnit[], from: string, move: M
 // A late result: work that was in flight when its lease ended (expiry, a lost host, a moved run) may still have
 // finished. The coordinator or the operator records the pushed branch and commit, and the unit goes to submitted,
 // so it is verified like any submission instead of being rerun. The old lease's epoch stays fenced.
-export function recordLateResult(run: SwarmRun, unit: WorkUnit, actor: Actor, coordEpoch: number | null, branch: string, commit: string, now: Date): WorkUnit {
+// Events a host writes about a run it gave up, or refusals that changed nothing, are not divergent writes.
+const NOT_DIVERGENT = new Set(["moved", "lease_ended_by_move", "answer_refused"]);
+export function isDivergentKind(kind: unknown): boolean {
+  return typeof kind === "string" && !NOT_DIVERGENT.has(kind);
+}
+
+export function recordLateResult(run: SwarmRun, unit: WorkUnit, actor: Actor, branch: string, commit: string): WorkUnit {
   requireOpen(run);
   requireSameRun(run, unit);
   // Operator only: the coordinator could otherwise put any commit into review without a worker (review of 6af517a).
   if (actor.role !== "operator") throw new SwarmError("forbidden", "only the operator records a late result");
-  void coordEpoch; void now;
   if (unit.state !== "outcome_unknown") throw new SwarmError("state", `unit ${unit.id} is ${unit.state}; only an outcome_unknown unit takes a late result`);
   return submitted(unit, branch, commit);
 }

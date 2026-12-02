@@ -176,6 +176,13 @@ test("a run whose host is lost is taken over by another host only by operator de
   skew = 610_000;
   expect(await refusal(post(b, TOKENS.agent, operatorKey.sign(decision)))).toEqual([409, expect.stringContaining("for clock skew")]);
   skew = 700_000;
+  // A lease whose end cannot be read is not taken as ended.
+  const held = a.swarm.snapshot("r6")!.run;
+  a.ledger.append("swarm.run", { run: { ...held, coordinator: { ...held.coordinator!, expiresAt: "not a date" } }, manifest: { count: 0, digest: "0".repeat(64) } });
+  await b.ledger.pullOnce();
+  expect(await refusal(post(b, TOKENS.agent, operatorKey.sign(decision)))).toEqual([400, expect.stringContaining("has no readable end")]);
+  a.ledger.append("swarm.run", { run: held, manifest: { count: 0, digest: "0".repeat(64) } });
+  await b.ledger.pullOnce();
   expect((await post(b, TOKENS.agent, operatorKey.sign(decision), "other")).status).toBe(400);
   expect(b.swarm.list(100).some((r) => r.id === "r6")).toBe(false);
   const res = await post(b, TOKENS.agent, operatorKey.sign(decision));
@@ -200,15 +207,16 @@ test("a run whose host is lost is taken over by another host only by operator de
   expect(b.swarm.inspect("r6").run.state).toBe("running");
   expect(() => b.swarm.submit(w, "r6", "u1", 1, "w1/u1", "c".repeat(40), "")).toThrow("is not active");
   const cB = { kind: "agent" as const, role: "coordinator" as const, credential: { agent: "coord2", ...coordB } };
-  expect(() => b.swarm.lateResult(cB, "r6", "u1", 2, "w1/u1", "c".repeat(40), "")).toThrow("only the operator records a late result");
-  expect(b.swarm.lateResult(op, "r6", "u1", null, "w1/u1", "c".repeat(40), "pushed while ws4 was down")).toMatchObject({ state: "submitted", commit: "c".repeat(40), epoch: 1 });
+  expect(() => b.swarm.lateResult(cB, "r6", "u1", "w1/u1", "c".repeat(40), "")).toThrow("only the operator records a late result");
+  expect(b.swarm.lateResult(op, "r6", "u1", "w1/u1", "c".repeat(40), "pushed while ws4 was down")).toMatchObject({ state: "submitted", commit: "c".repeat(40), epoch: 1 });
   // A partition heals: ws4 had taken more writes to its copy, which reach ws15 only now. ws15 reports them.
   a.swarm.recordSpend(op, "r6", null, 0.5, "spent on ws4 during the partition");
   mirror(a);
   await b.ledger.pullOnce();
   const late = b.swarm.recentEvents("r6", 50).filter((x) => x.kind === "diverged");
-  expect(late.length).toBeGreaterThanOrEqual(2);
-  expect(late.map((x) => x.detail).join("\n")).toContain("spent on ws4 during the partition");
+  // One report at the move (the start of u1) and one per write that arrived later: the spend and its event.
+  expect(late.map((x) => x.detail.split("\n")[1])).toEqual([expect.stringContaining("running u1"), expect.stringContaining("spend: 0.5 USD")]);
+  const divergedBefore = late.length;
   // ws4 comes back and copies ws15's log: it learns of the move and refuses writes to r6, also from its old workers.
   // The first time, applying the move fails: the entry is still stored, replication goes on, the move is retried.
   mirror(b);
@@ -228,6 +236,13 @@ test("a run whose host is lost is taken over by another host only by operator de
   expect(a.swarm.sweepOpen().failed).toEqual([]);
   await a.ledger.pullOnce();
   expect(a.swarm.recentEvents("r6", 50).filter((x) => x.kind === "moved")).toHaveLength(1);
+  // The events ws4 wrote when it gave the run up, and answers refused on its old copy, are not divergence on ws15.
+  expect(a.swarm.recentEvents("r6", 50).filter((x) => x.kind === "lease_ended_by_move").map((x) => x.unitId)).toEqual(["u1"]);
+  a.swarm.noteRefusedAnswer("r6", "operator-1", "stop", "test refusal on the old copy");
+  expect(a.swarm.recentEvents("r6", 50).filter((x) => x.kind === "answer_refused")).toEqual([]);
+  mirror(a);
+  await b.ledger.pullOnce();
+  expect(b.swarm.recentEvents("r6", 50).filter((x) => x.kind === "diverged")).toHaveLength(divergedBefore);
   // Later ws15 is lost and the operator moves the run back to ws4, from ws15's log.
   skew = 400_000;
   const headB = a.ledger.head("ws15")!;

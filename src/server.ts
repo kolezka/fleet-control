@@ -390,7 +390,11 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
             try {
               return Response.json(swarm.answerGate({ kind: "operator", name: who?.name ?? "web-ui" }, req.params.id, b.move, { state: b.expectedState, revision: b.expectedRevision }, note));
             } catch (e) {
-              if (e instanceof SwarmError) swarm.noteRefusedAnswer(req.params.id, who?.name ?? "web-ui", b.move, e.message);
+              if (e instanceof SwarmError) {
+                // The note is best effort; the caller gets the refusal it caused, not a logging error.
+                try { swarm.noteRefusedAnswer(req.params.id, who?.name ?? "web-ui", b.move, e.message); }
+                catch (noteError) { console.warn(`swarm: could not log refused answer on ${req.params.id}: ${noteError instanceof Error ? noteError.message : String(noteError)}`); }
+              }
               throw e;
             }
           } catch (e) {

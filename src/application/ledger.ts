@@ -3,7 +3,7 @@
 // signature, member key, and link to the previous entry. Swarm events are mirrored into the own chain, and
 // operator-signed gate decisions are applied to a run held here and logged, so their proof travels with the log.
 import { acceptGate, acceptRehome, checkLink, GENESIS, MAX_DATA_BYTES, parseEntry, parseRehome, type GateDecision, type Head, type LogEntry, type RehomeDecision } from "../domain/ledger.ts";
-import { type MoveMark, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
+import { isDivergentKind, type MoveMark, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
 import { canonicalJson, keyForEntry, MeshError, type Membership, type Signed } from "../domain/mesh.ts";
 import { createHash } from "node:crypto";
 import { verifySigned, type Signer } from "../data/host-key.ts";
@@ -313,7 +313,9 @@ export function ledgerUseCases(deps: {
       if (!found) throw new MeshError("invalid", `${decision.from}'s log up to #${decision.fromSeq} holds no complete snapshot of run ${decision.runId}; name a later entry or check for snapshots too big to log`);
       // A coordinator lease still live (with clock skew allowed) means the run may be moving on its host.
       const lease = (newest ?? found.run).coordinator;
-      if (lease && new Date(lease.expiresAt).getTime() + LEASE_SKEW_MS > now().getTime()) throw new MeshError("stale", `coordinator lease of run ${decision.runId} runs until ${lease.expiresAt} (plus ${LEASE_SKEW_MS / 1000} s for clock skew); wait for it to end`);
+      const leaseEnd = lease ? new Date(lease.expiresAt).getTime() : NaN;
+      if (lease && !Number.isFinite(leaseEnd)) throw new MeshError("invalid", `coordinator lease of run ${decision.runId} has no readable end (${String(lease.expiresAt)})`);
+      if (lease && leaseEnd + LEASE_SKEW_MS > now().getTime()) throw new MeshError("stale", `coordinator lease of run ${decision.runId} runs until ${lease.expiresAt} (plus ${LEASE_SKEW_MS / 1000} s for clock skew); wait for it to end`);
       return { decision, signed, run: found.run, units: found.units };
     },
 
@@ -323,7 +325,7 @@ export function ledgerUseCases(deps: {
       const out: { seq: number; kind: string; detail: string }[] = [];
       for (const e of store.ownOfTypeAfter(from, "swarm.event", fromSeq)) {
         const ev = e.body.data as { runId?: string; kind?: string; unitId?: string | null; detail?: string };
-        if (ev.runId === runId && ev.kind !== "moved") out.push({ seq: e.body.seq, kind: `${ev.kind}${ev.unitId ? ` ${ev.unitId}` : ""}`, detail: String(ev.detail ?? "").slice(0, 300) });
+        if (ev.runId === runId && isDivergentKind(ev.kind)) out.push({ seq: e.body.seq, kind: `${ev.kind}${ev.unitId ? ` ${ev.unitId}` : ""}`, detail: String(ev.detail ?? "").slice(0, 300) });
       }
       return out;
     },

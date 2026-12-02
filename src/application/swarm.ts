@@ -35,6 +35,7 @@ import {
   validateUnitPlan,
   proposeFixUnits,
   verifyUnit,
+  isDivergentKind,
 } from "../domain/swarm.ts";
 
 export type AgentCredential = { agent: string; incarnation: string; token: string };
@@ -315,12 +316,12 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
     },
 
     // Records work that finished after its lease ended (expired, host lost, run moved): the unit goes to submitted.
-    lateResult(caller: SwarmCaller, runId: string, unitId: string, epoch: number | null, branch: string, commit: string, evidence: string): WorkUnit {
+    lateResult(caller: SwarmCaller, runId: string, unitId: string, branch: string, commit: string, evidence: string): WorkUnit {
       return store.write((tx) => {
         const actor = actorOf(caller);
         const at = now();
         const { run, units } = settle(tx, runId, at);
-        const u = recordLateResult(run, unitIn(units, unitId), actor, epoch, branch, commit, at);
+        const u = recordLateResult(run, unitIn(units, unitId), actor, branch, commit);
         tx.saveUnit(u);
         tx.event(runId, unitId, "late_result", who(caller, actor), `${branch} ${commit} after epoch ${u.epoch} ended. ${evidence.slice(0, 2000)}`);
         return u;
@@ -396,7 +397,7 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
         for (const u of tx.units(runId)) {
           if (u.state !== "leased" && u.state !== "running") continue;
           tx.saveUnit({ ...u, state: "outcome_unknown", lease: null });
-          tx.event(runId, u.id, "outcome_unknown", "system", `run moved to ${to}; lease of ${u.lease?.holder} epoch ${u.epoch} ends here`);
+          tx.event(runId, u.id, "lease_ended_by_move", "system", `run moved to ${to}; lease of ${u.lease?.holder} epoch ${u.epoch} ends here`);
         }
         tx.event(runId, null, "moved", by, `run moved to ${to} by operator decision; this host takes no more writes for it`);
         return true;
@@ -409,7 +410,7 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
     // old host wrote after the move point is a write to the copy that was no longer live (a partition healed):
     // it is recorded here as diverged, once per log entry.
     noteCopiedEvent(host: string, seq: number, ev: { runId?: string; unitId?: string | null; kind?: string; detail?: string }): void {
-      if (typeof ev.runId !== "string" || ev.kind === "moved") return;
+      if (typeof ev.runId !== "string" || !isDivergentKind(ev.kind)) return;
       const run = store.run(ev.runId);
       // Entries up to the move point were held before the adoption, so only later ones arrive here; the seq check
       // is a guard, not reachable through replication (no mutation control).
@@ -420,7 +421,8 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
     // A gate answer the run refused (stale state or revision, wrong move) is kept in the run's history.
     // Unknown runs are skipped here so the caller sees the original error, not a second not_found from this note.
     noteRefusedAnswer(runId: string, by: string, move: string, reason: string): void {
-      if (!store.run(runId)) return;
+      const run = store.run(runId);
+      if (!run || run.movedTo) return;
       store.write((tx) => {
         tx.run(runId);
         tx.event(runId, null, "answer_refused", by, `${move.slice(0, 40)}: ${reason}`.slice(0, 1000));

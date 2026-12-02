@@ -517,11 +517,11 @@ describe("taking over a run on another host", () => {
     const run = { ...newRun("r1", task, T0, "coord"), state: "running" as const };
     const opActor = { role: "operator" as const, name: "op", incarnation: "-" };
     const u = { ...unit("a", "outcome_unknown"), epoch: 2 };
-    expect(recordLateResult(run, u, opActor, null, "w1/a", "c".repeat(40), T0)).toMatchObject({ state: "submitted", branch: "w1/a", commit: "c".repeat(40), epoch: 2, lease: null });
-    expect(kind(() => recordLateResult({ ...run, coordinatorEpoch: 1, coordinator: { holder: "coord", incarnation: "c1", epoch: 1, expiresAt: at(600).toISOString() } }, u, { role: "coordinator", name: "coord", incarnation: "c1" }, 1, "w1/a", "c".repeat(40), T0))).toBe("forbidden");
-    expect(kind(() => recordLateResult(run, unit("b", "running"), opActor, null, "w1/a", "c".repeat(40), T0))).toBe("state");
-    expect(kind(() => recordLateResult(run, u, { role: "worker", name: "w1", incarnation: "i1" }, null, "w1/a", "c".repeat(40), T0))).toBe("forbidden");
-    expect(kind(() => recordLateResult(run, u, opActor, null, "-x", "c".repeat(40), T0))).toBe("invalid");
+    expect(recordLateResult(run, u, opActor, "w1/a", "c".repeat(40))).toMatchObject({ state: "submitted", branch: "w1/a", commit: "c".repeat(40), epoch: 2, lease: null });
+    expect(kind(() => recordLateResult({ ...run, coordinatorEpoch: 1, coordinator: { holder: "coord", incarnation: "c1", epoch: 1, expiresAt: at(600).toISOString() } }, u, { role: "coordinator", name: "coord", incarnation: "c1" }, "w1/a", "c".repeat(40)))).toBe("forbidden");
+    expect(kind(() => recordLateResult(run, unit("b", "running"), opActor, "w1/a", "c".repeat(40)))).toBe("state");
+    expect(kind(() => recordLateResult(run, u, { role: "worker", name: "w1", incarnation: "i1" }, "w1/a", "c".repeat(40)))).toBe("forbidden");
+    expect(kind(() => recordLateResult(run, u, opActor, "-x", "c".repeat(40)))).toBe("invalid");
   });
   test("a later move wins over an earlier one", () => {
     expect(laterMove({ issuedAt: "2026-12-01T10:00:01.000Z", sig: "a" }, { issuedAt: "2026-12-01T10:00:00.000Z", sig: "z" })).toBe(true);
