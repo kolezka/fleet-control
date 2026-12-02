@@ -460,14 +460,15 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
             const why = ledger.writable();
             if (why) return Response.json({ error: { kind: "unavailable", message: why } }, { status: 503 });
             const key = `${signed.signer.slice(0, 8)}… sig ${signed.sig.slice(0, 8)}…`;
-            const view = swarm.adopt({ kind: "operator", name: `operator key ${key} via ${who?.name ?? "loopback"}` }, { run, units }, decision.from, { issuedAt: decision.issuedAt, sig: signed.sig }, decision.note,
+            swarm.adopt({ kind: "operator", name: `operator key ${key} via ${who?.name ?? "loopback"}` }, { run, units }, decision.from, { issuedAt: decision.issuedAt, sig: signed.sig }, decision.note,
               () => {
                 ledger.logRehome(signed, `run ${decision.runId} taken over from ${decision.from}#${decision.fromSeq}`);
-              });
-            // Writes the old host made to its copy after the cut, already copied here, are reported on the run.
-            const diverged = ledger.divergedAfter(decision.from, decision.fromSeq, decision.runId);
-            if (diverged.length) swarm.noteDiverged(decision.runId, decision.from, diverged);
-            return Response.json(view);
+                // Writes the old host made to its copy after the cut, already copied here, are reported on the run
+                // in the same transaction; later ones are reported as they arrive (noteCopiedEvent).
+                const diverged = ledger.divergedAfter(decision.from, decision.fromSeq, decision.runId);
+                if (diverged.length) swarm.noteDiverged(decision.runId, decision.from, diverged);
+              }, decision.fromSeq);
+            return Response.json(swarm.inspect(decision.runId));
           } catch (e) {
             if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
             if (e instanceof MeshError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: meshStatus[e.kind] });

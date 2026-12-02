@@ -26,6 +26,8 @@ const intruder = signerFromPem(newKeyPem());
 // Hosts the test reports live to the ledger, and a clock offset for the ledger only (lease checks).
 const liveHosts = new Set<string>();
 let skew = 0;
+// Hosts whose next copied move throws, to check it is kept and retried instead of stalling replication.
+const failMove = new Set<string>();
 type Host = { name: string; signer: Signer; mesh: MeshUseCases; ledger: LedgerUseCases; swarm: SwarmUseCases; server: ReturnType<typeof serve> };
 const hosts: Host[] = [];
 
@@ -37,7 +39,7 @@ function start(name: string): Host {
   const fetchJson = snapshotFetcher(TOKENS.viewer);
   const mesh = meshUseCases({ store: new MeshStore(db), operatorKey: operatorKey.publicKey, self: { name, signer }, describe: () => ({ harnesses: [], models: [], maxAgents: 1, runningAgents: 0 }), fetchSnapshot: fetchJson });
   const swarm = swarmUseCases(new SwarmStore(db));
-  const ledger = ledgerUseCases({ store: new LedgerStore(db), membership: () => mesh.membership(), operatorKey: operatorKey.publicKey, self: { name, signer }, fetchEntries: fetchJson, onMovedAway: (runId, to, by, move) => { swarm.markMoved(runId, to, by, move); }, hostLive: (host) => liveHosts.has(host), now: () => new Date(Date.now() + skew) });
+  const ledger = ledgerUseCases({ store: new LedgerStore(db), membership: () => mesh.membership(), operatorKey: operatorKey.publicKey, self: { name, signer }, fetchEntries: fetchJson, onMovedAway: (runId, to, by, move) => { if (failMove.has(name)) throw new Error("test: move not applied"); swarm.markMoved(runId, to, by, move); }, onCopiedEvent: (host, seq, ev) => swarm.noteCopiedEvent(host, seq, ev), hostLive: (host) => liveHosts.has(host), now: () => new Date(Date.now() + skew) });
   ledger.acceptOwnChain();
   const auth = new Auth(parseTokens(Object.entries(TOKENS).map(([role, t]) => tokenLine(`${role}-1`, t, role as "operator")).join("\n")));
   const server = serve({ fleet, store, control: { commands, deliverer: new Deliverer(commands, async () => ({ exitCode: 0, stdout: "", stderr: "" })), mesh, ledger, swarm } }, 0, { auth });
@@ -137,13 +139,16 @@ test("a run whose host is lost is taken over by another host only by operator de
   const mid = b.ledger.checkRehome(operatorKey.sign({ ...decision, fromSeq: unitEntry.body.seq, fromHash: entryHash(unitEntry.body) }));
   expect(mid.units.map((u) => [u.id, u.state])).toEqual([["u1", "offered"], ["u2", "offered"]]);
   // A run snapshot whose manifest does not match the unit snapshots before it is not a complete state.
-  a.ledger.append("swarm.run", { run: { ...a.swarm.snapshot("r6")!.run, revision: 999 }, manifest: { u1: "0".repeat(64), u2: "0".repeat(64) } });
+  a.ledger.append("swarm.run", { run: { ...a.swarm.snapshot("r6")!.run, revision: 999 }, manifest: { count: 2, digest: "0".repeat(64) } });
   await b.ledger.pullOnce();
   const torn = b.ledger.head("ws4")!;
   expect(b.ledger.checkRehome(operatorKey.sign({ ...decision, fromSeq: torn.seq, fromHash: torn.hash })).run.revision).not.toBe(999);
   skew = 0;
   // After the cut, ws4 still took a write from its worker; ws15 has it but it was not part of the move.
   a.swarm.start(w, "r6", "u1", 1);
+  mirror(a);
+  // The coordinator renews after the cut. The decision names the older entry, but the newest held lease counts.
+  a.swarm.renewCoordinator(c, "r6", e, 600);
   mirror(a);
   await b.ledger.pullOnce();
   const post = (h: Host, token: string, doc: unknown, runId = "r6") => fetch(`${h.server.url}api/swarm/runs/${runId}/rehome`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(doc) });
@@ -164,7 +169,13 @@ test("a run whose host is lost is taken over by another host only by operator de
   // The coordinator lease in the snapshot still runs: wait for it to end.
   const leased = await post(b, TOKENS.agent, operatorKey.sign(decision));
   expect([leased.status, ((await leased.json()) as { error: { message: string } }).error.message]).toEqual([409, expect.stringContaining("coordinator lease of run r6 runs until")]);
+  // Past the lease at the move point but within the renewed one: still refused.
   skew = 120_000;
+  expect(await refusal(post(b, TOKENS.agent, operatorKey.sign(decision)))).toEqual([409, expect.stringContaining("coordinator lease of run r6 runs until")]);
+  // Within 30 s of the renewed lease's end: still refused (clock skew between hosts).
+  skew = 610_000;
+  expect(await refusal(post(b, TOKENS.agent, operatorKey.sign(decision)))).toEqual([409, expect.stringContaining("for clock skew")]);
+  skew = 700_000;
   expect((await post(b, TOKENS.agent, operatorKey.sign(decision), "other")).status).toBe(400);
   expect(b.swarm.list(100).some((r) => r.id === "r6")).toBe(false);
   const res = await post(b, TOKENS.agent, operatorKey.sign(decision));
@@ -187,11 +198,29 @@ test("a run whose host is lost is taken over by another host only by operator de
   const coordB = b.swarm.startIncarnation(op, "coord2");
   b.swarm.transferCoordinator(op, "r6", { agent: "coord2", incarnation: coordB.incarnation });
   expect(b.swarm.inspect("r6").run.state).toBe("running");
-  expect(() => b.swarm.submit(w, "r6", "u1", 1, "w1/u1", "c".repeat(40), "")).toThrow();
+  expect(() => b.swarm.submit(w, "r6", "u1", 1, "w1/u1", "c".repeat(40), "")).toThrow("is not active");
+  const cB = { kind: "agent" as const, role: "coordinator" as const, credential: { agent: "coord2", ...coordB } };
+  expect(() => b.swarm.lateResult(cB, "r6", "u1", 2, "w1/u1", "c".repeat(40), "")).toThrow("only the operator records a late result");
   expect(b.swarm.lateResult(op, "r6", "u1", null, "w1/u1", "c".repeat(40), "pushed while ws4 was down")).toMatchObject({ state: "submitted", commit: "c".repeat(40), epoch: 1 });
+  // A partition heals: ws4 had taken more writes to its copy, which reach ws15 only now. ws15 reports them.
+  a.swarm.recordSpend(op, "r6", null, 0.5, "spent on ws4 during the partition");
+  mirror(a);
+  await b.ledger.pullOnce();
+  const late = b.swarm.recentEvents("r6", 50).filter((x) => x.kind === "diverged");
+  expect(late.length).toBeGreaterThanOrEqual(2);
+  expect(late.map((x) => x.detail).join("\n")).toContain("spent on ws4 during the partition");
   // ws4 comes back and copies ws15's log: it learns of the move and refuses writes to r6, also from its old workers.
+  // The first time, applying the move fails: the entry is still stored, replication goes on, the move is retried.
   mirror(b);
-  await a.ledger.pullOnce();
+  failMove.add("ws4");
+  const firstPull = (await a.ledger.pullOnce())[0]!;
+  expect(firstPull).toMatchObject({ ok: true, refused: [] });
+  expect(a.ledger.head("ws15")).toEqual(b.ledger.head("ws15"));
+  expect(a.swarm.inspect("r6").run.movedTo).toBeUndefined();
+  expect(a.ledger.retryPendingMoves().pending).toEqual([expect.stringContaining("test: move not applied")]);
+  failMove.delete("ws4");
+  expect(a.ledger.retryPendingMoves().pending).toEqual([]);
+  expect(a.ledger.retryPendingMoves().pending).toEqual([]);
   expect(a.swarm.inspect("r6").run).toMatchObject({ movedTo: "ws15", coordinator: null });
   expect(a.swarm.inspect("r6").units.find((u) => u.id === "u1")).toMatchObject({ state: "outcome_unknown", lease: null });
   expect(() => a.swarm.submit(w, "r6", "u1", 1, "w1/u1", "c".repeat(40), "")).toThrow("was moved to ws15");
@@ -202,7 +231,7 @@ test("a run whose host is lost is taken over by another host only by operator de
   // Later ws15 is lost and the operator moves the run back to ws4, from ws15's log.
   skew = 400_000;
   const headB = a.ledger.head("ws15")!;
-  const back = { ...decision, from: "ws15", to: "ws4", fromSeq: headB.seq, fromHash: headB.hash, issuedAt: new Date(t + 1000).toISOString(), note: "ws15 lost" };
+  const back = { ...decision, from: "ws15", to: "ws4", fromSeq: headB.seq, fromHash: headB.hash, issuedAt: new Date(t + 1000).toISOString(), expiresAt: new Date(t + 1800_000).toISOString(), note: "ws15 lost" };
   // Moving from ws4 again is refused: the run was last moved to ws15.
   expect((await post(a, TOKENS.agent, operatorKey.sign({ ...back, from: "ws4", fromSeq: a.ledger.head("ws4")!.seq, fromHash: a.ledger.head("ws4")!.hash }))).status).toBe(400);
   const res2 = await post(a, TOKENS.agent, operatorKey.sign(back));
@@ -219,8 +248,14 @@ test("a run whose host is lost is taken over by another host only by operator de
   b.ledger.append("swarm.rehome", { decision: operatorKey.sign({ ...back, from: "ws4", to: "ws9", issuedAt: new Date(t + 2000).toISOString() }), outcome: "forged" });
   await a.ledger.pullOnce();
   expect(a.swarm.inspect("r6").run.movedTo).toBeUndefined();
+  // Nor does it count when a later move is checked: the run was last moved to ws4 by ws4's own entry.
+  const headB2 = a.ledger.head("ws15")!;
+  expect(() => a.ledger.checkRehome(operatorKey.sign({ ...back, fromSeq: headB2.seq, fromHash: headB2.hash, issuedAt: new Date(t + 1500).toISOString() }))).toThrow("was last moved to ws4, not ws15");
   // A run this host holds and has not given up is never replaced by an adopted copy.
   const other = b.swarm.snapshot("r6")!;
   expect(() => a.swarm.adopt(op, { ...other, run: { ...other.run, movedTo: undefined } }, "ws15", { issuedAt: new Date(t + 3000).toISOString(), sig: "z" }, "x")).toThrow("already exists here");
+  // ws15's copy was given up by the later move; an adoption there by an older decision is refused.
+  const back2 = a.swarm.snapshot("r6")!;
+  expect(() => b.swarm.adopt(op, back2, "ws4", { issuedAt: decision.issuedAt, sig: "z" }, "x")).toThrow("moved by a later decision");
   skew = 0;
 });

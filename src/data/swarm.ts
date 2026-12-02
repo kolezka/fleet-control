@@ -2,7 +2,7 @@
 // Rules live in src/domain/swarm.ts; this store loads, saves and appends events inside one transaction.
 import type { Database } from "bun:sqlite";
 import { randomBytes, createHash } from "node:crypto";
-import { NO_RUN, SwarmError, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
+import { laterMove, NO_RUN, SwarmError, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
 
 export type SwarmEvent = { seq: number; runId: string; unitId: string | null; kind: string; actor: string; detail: string; at: string };
 export type SwarmTx = {
@@ -22,7 +22,7 @@ export type SwarmTx = {
 const digest = (token: string) => createHash("sha256").update(token).digest("hex");
 
 export class SwarmStore {
-  constructor(private db: Database, private now: () => Date = () => new Date()) {
+  constructor(readonly db: Database, private now: () => Date = () => new Date()) {
     db.run(`CREATE TABLE IF NOT EXISTS swarm_runs (id TEXT PRIMARY KEY, doc TEXT NOT NULL, updated_at TEXT NOT NULL)`);
     db.run(`CREATE TABLE IF NOT EXISTS swarm_units (run_id TEXT NOT NULL REFERENCES swarm_runs(id), id TEXT NOT NULL, doc TEXT NOT NULL, PRIMARY KEY (run_id, id))`);
     db.run(`CREATE TABLE IF NOT EXISTS swarm_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, unit_id TEXT, kind TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT NOT NULL, at TEXT NOT NULL)`);
@@ -98,6 +98,7 @@ export class SwarmStore {
         if (held) {
           const old = JSON.parse(held.doc) as SwarmRun;
           if (!old.movedTo) throw new SwarmError("state", `run ${run.id} already exists here`);
+          if (!run.move || !laterMove(run.move, old.move)) throw new SwarmError("state", `run ${run.id}: the copy here was moved by a later decision than this one`);
           const revision = Math.max(old.revision ?? 0, run.revision) + 1;
           this.db.query("UPDATE swarm_runs SET doc = ?, updated_at = ? WHERE id = ?").run(JSON.stringify({ ...run, revision }), this.now().toISOString(), run.id);
           this.db.query("DELETE FROM swarm_units WHERE run_id = ?").run(run.id);

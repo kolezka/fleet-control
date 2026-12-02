@@ -9,11 +9,18 @@ const targets: Target[] = [
     file: "src/application/ledger.ts",
     test: "src/ledger-http-offline.test.ts",
     mutations: [
-      ["rehome off a live host", "if (deps.hostLive?.(decision.from)) throw", "if (false) throw"],
+      ["rehome off a live host", "if (deps.hostLive(decision.from)) throw", "if (false) throw"],
       ["rehome over a later move", "if (m.issuedAt > mark.issuedAt || (m.issuedAt === mark.issuedAt && m.sig >= mark.sig)) throw", "if (false) throw"],
       ["rehome from the wrong host", "if (latest && latest.d.to !== decision.from) throw", "if (false) throw"],
-      ["incomplete snapshot accepted", "const complete = ids.length === units.size && ids.every((id) => units.get(id)?.h === data.manifest![id]);", "const complete = true;"],
-      ["live coordinator lease ignored", "if (found.run.coordinator && leaseLive(found.run.coordinator, now())) throw", "if (false) throw"],
+      ["incomplete snapshot accepted", "const complete = data.manifest.count === units.size && data.manifest.digest === unitsDigest(pairs);", "const complete = true;"],
+      ["live coordinator lease ignored", "if (lease && new Date(lease.expiresAt).getTime() + LEASE_SKEW_MS > now().getTime()) throw", "if (false) throw"],
+      ["lease from the move point only", "const lease = (newest ?? found.run).coordinator;", "const lease = found.run.coordinator;"],
+      ["no clock skew for the lease", "const LEASE_SKEW_MS = 30_000;", "const LEASE_SKEW_MS = 0;"],
+      ["failed move not kept", "      store.setCursor(`${PENDING_MOVE}${entry.host}#${entry.seq}`, 1);\n", "\n"],
+      ["failed move stalls replication", "    try { movedAway(entry); }\n    catch (e) {", "    try { movedAway(entry); }\n    catch (e) { throw e;"],
+      ["pending move cleared without applying", "          if (e) movedAway(e.body);\n", "\n"],
+      ["late events not reported", "entry.type === \"swarm.event\" && deps.onCopiedEvent ? () => copiedEvent(entry)", "false ? () => copiedEvent(entry)"],
+      ["latest-move scan trusts any host", "if (d.runId !== decision.runId || e.body.host !== d.to) continue;", "if (d.runId !== decision.runId) continue;"],
       ["moved-away applied on own entry", "if (entry.host !== d.to || entry.host === self.name) return;", "if (entry.host === self.name) return;"],
       ["units logged after run", "    for (const u of snap.units) logSnapshot(", "    for (const u of snap.units.slice(1)) logSnapshot("],
     ],
@@ -24,7 +31,11 @@ const targets: Target[] = [
     mutations: [
       ["snapshot unchecked", "  checkRunSnapshot(run, units);\n", "\n"],
       ["overBudget unchecked", 'run.overBudget !== run.spentUsd > run.task.limits.maxSpendUsd) throw', 'false) throw'],
-      ["late result by anyone", "  requireCoordinator(run, actor, coordEpoch, now);\n  if (unit.state !== \"outcome_unknown\")", "  if (unit.state !== \"outcome_unknown\")"],
+      ["late result by the coordinator", 'if (actor.role !== "operator") throw new SwarmError("forbidden", "only the operator records a late result");', ''],
+      ["frozen without frozenFrom", 'if ((run.state === "frozen") !== (run.frozenFrom !== null)) throw', 'if (false) throw'],
+      ["submitted without commit", 'if (done && (!u.commit || !u.branch)) throw', 'if (false) throw'],
+      ["verified commit unchecked", 'if ((u.state === "verified" || u.state === "integrated") && u.verifiedCommit !== u.commit) throw', 'if (false) throw'],
+      ["integrated without merge", 'if (u.state === "integrated" && !u.mergeCommit) throw', 'if (false) throw'],
       ["late result on any unit", 'if (unit.state !== "outcome_unknown") throw', 'if (false) throw'],
     ],
   },
@@ -33,6 +44,7 @@ const targets: Target[] = [
     test: "src/ledger-http-offline.test.ts",
     mutations: [
       ["older move applied", "if (!laterMove(move, run.move)) return false;", ""],
+      ["renewal not logged", "        tx.event(runId, null, \"coordinator_renewed\",", "        void (runId as unknown as null, \"coordinator_renewed\","],
     ],
   },
   {
@@ -40,6 +52,7 @@ const targets: Target[] = [
     test: "src/ledger-http-offline.test.ts",
     mutations: [
       ["adopt over a live run", "if (!old.movedTo) throw", "if (false) throw"],
+      ["adopt over a later move", "if (!run.move || !laterMove(run.move, old.move)) throw", "if (false) throw"],
     ],
   },
   {
@@ -54,7 +67,7 @@ const targets: Target[] = [
     test: "src/domain/swarm.test.ts",
     mutations: [
       ["adopted run not frozen", 'const next: SwarmRun = { ...run, state: "frozen",', 'const next: SwarmRun = { ...run, state: run.state,'],
-      ["adopted run keeps coordinator", 'frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, coordinator: null, movedFrom: from, move };', 'frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, movedFrom: from, move };'],
+      ["adopted run keeps coordinator", 'frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, coordinator: null, movedFrom: from,', 'frozenFrom: run.state === "frozen" ? run.frozenFrom : run.state, movedFrom: from,'],
       ["adopted leases rerun", 'ended.includes(u) ? { ...u, state: "outcome_unknown" as const, lease: null }', 'ended.includes(u) ? { ...u, state: "offered" as const, lease: null }'],
       ["adopt closed run", "  requireOpen(run);\n  if (run.movedTo) throw", "  if (run.movedTo) throw"],
       ["adopt moved run", "if (run.movedTo) throw new SwarmError(\"state\", `run ${run.id} had already moved", "if (false) throw new SwarmError(\"state\", `run ${run.id} had already moved"],

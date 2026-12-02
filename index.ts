@@ -221,6 +221,7 @@ const meshSetup = () => {
   });
   const swarmRef = () => swarm;
   const ledger = ledgerUseCases({
+    // Same database as the swarm store: a copied move is applied in the transaction that stores its entry.
     store: new LedgerStore(store.db),
     membership: () => mesh.membership(),
     operatorKey: settings.operatorKey,
@@ -228,6 +229,7 @@ const meshSetup = () => {
     fetchEntries: snapshotFetcher(peerToken),
     onMovedAway: (runId, to, by, move) => { if (swarmRef().markMoved(runId, to, by, move)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
     hostLive: (host) => mesh.status().hosts.some((h) => h.name === host && h.status === "live"),
+    onCopiedEvent: (host, seq, ev) => swarmRef().noteCopiedEvent(host, seq, ev),
   });
   console.log(`mesh on as ${settings.name}, host key ${signer.publicKey}`);
   let running = false;
@@ -248,6 +250,7 @@ const meshSetup = () => {
     const rec = await ledger.recoverOwnChain();
     if (!rec.done) console.warn(`log recovery pending: ${rec.failed.join("; ")}`);
     else if (rec.appended) console.log(`log recovery: ${rec.appended} own entries restored from peers`);
+    for (const p of ledger.retryPendingMoves().pending) console.error(`log: copied move still not applied: ${p}`);
     if (ledger.writable() === null) {
       try { ledger.mirrorSwarm((after, limit) => swarm.events(after, limit), 50, (runId) => swarm.snapshot(runId)); } catch (e) { console.warn(`log mirror: ${e instanceof Error ? e.message : String(e)}`); }
     }

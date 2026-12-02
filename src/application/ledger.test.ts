@@ -23,7 +23,7 @@ function mesh(hosts: [string, Signer][], opts: { ready?: boolean } = {}) {
   const make = (name: string, signer: Signer, store = new LedgerStore(new Database(":memory:")), ready = opts.ready !== false) => {
     stores[name] = store;
     nodes[name] = ledgerUseCases({
-      store, membership: () => m.current, operatorKey: operator.publicKey, self: { name, signer }, now: () => NOW,
+      store, membership: () => m.current, operatorKey: operator.publicKey, self: { name, signer }, now: () => NOW, hostLive: () => false,
       fetchEntries: async (u) => {
         const x = new URL(u);
         const peer = Object.keys(nodes).find((n) => u.startsWith(url(n)))!;
@@ -115,7 +115,7 @@ test("a refused entry stops the batch, so later entries from that peer are not j
 
 test("a host not in the membership under its key does not write", () => {
   const { nodes } = mesh([["ws4", ws4]]);
-  const stray = ledgerUseCases({ store: new LedgerStore(new Database(":memory:")), membership: () => members([["ws4", ws4]]), operatorKey: operator.publicKey, self: { name: "ws4", signer: intruder }, fetchEntries: async () => ({ entries: [], more: false }) });
+  const stray = ledgerUseCases({ store: new LedgerStore(new Database(":memory:")), membership: () => members([["ws4", ws4]]), operatorKey: operator.publicKey, self: { name: "ws4", signer: intruder }, hostLive: () => false, fetchEntries: async () => ({ entries: [], more: false }) });
   stray.acceptOwnChain();
   expect(() => stray.append("note", {})).toThrow("not a member under this key");
   // An entry over the data cap is refused before it is signed or stored.
@@ -129,7 +129,7 @@ test("a host that lost its database takes its chain back from peers before writi
   await nodes.ws15!.pullOnce();
   // ws4 comes back with an empty database and the same key.
   const fresh = make("ws4", ws4, new LedgerStore(new Database(":memory:")), false);
-  const blank = ledgerUseCases({ store: new LedgerStore(new Database(":memory:")), membership: () => members([["ws4", ws4], ["ws15", ws15]]), operatorKey: operator.publicKey, self: { name: "ws4", signer: ws4 }, fetchEntries: async () => { throw new Error("unused"); } });
+  const blank = ledgerUseCases({ store: new LedgerStore(new Database(":memory:")), membership: () => members([["ws4", ws4], ["ws15", ws15]]), operatorKey: operator.publicKey, self: { name: "ws4", signer: ws4 }, hostLive: () => false, fetchEntries: async () => { throw new Error("unused"); } });
   expect(() => blank.append("note", {})).toThrow("has not recovered its own log");
   down.add("ws15");
   expect(await fresh.recoverOwnChain()).toMatchObject({ done: false });

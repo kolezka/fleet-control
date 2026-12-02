@@ -134,7 +134,10 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
         const actor = actorOf(caller);
         const at = now();
         const { run } = settle(tx, runId, at);
-        tx.saveRun(renewCoordinator(run, actor, epoch, at, seconds));
+        const next = renewCoordinator(run, actor, epoch, at, seconds);
+        tx.saveRun(next);
+        // Logged, so the run snapshot in the signed log carries the renewed lease and a takeover waits for it.
+        tx.event(runId, null, "coordinator_renewed", who(caller, actor), `epoch ${epoch} until ${next.coordinator!.expiresAt}`);
       });
       return view(runId);
     },
@@ -367,11 +370,11 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
 
     // Takes over a run from the snapshot logged by its lost host, by operator decision only. `record` logs the
     // signed decision in the same transaction.
-    adopt(caller: SwarmCaller, snapshot: { run: SwarmRun; units: WorkUnit[] }, from: string, move: MoveMark, note: string, record?: () => void): RunView {
+    adopt(caller: SwarmCaller, snapshot: { run: SwarmRun; units: WorkUnit[] }, from: string, move: MoveMark, note: string, record?: () => void, fromSeq = 0): RunView {
       const actor = operatorOnly(caller);
       const runId = snapshot.run.id;
       store.write((tx) => {
-        const { run, units, ended } = adoptRun(snapshot.run, snapshot.units, from, move);
+        const { run, units, ended } = adoptRun(snapshot.run, snapshot.units, from, move, fromSeq);
         tx.adoptRows(run, units);
         tx.event(runId, null, "adopted", actor.name, `from ${from} in state ${run.frozenFrom}; waits for operator transfer. ${note.slice(0, 500)}`);
         for (const u of ended) tx.event(runId, u.id, "outcome_unknown", "system", `lease of ${u.lease?.holder} epoch ${u.lease?.epoch} was held on ${from}; waits for coordinator or operator`);
@@ -402,6 +405,18 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
 
     // Records, on a run taken over here, swarm events its old host logged after the cut. Those writes happened on
     // a copy that is no longer live; the coordinator or operator decides what to do about them.
+    // A swarm event copied from another host's log. On a run this host took over from that host, an event the
+    // old host wrote after the move point is a write to the copy that was no longer live (a partition healed):
+    // it is recorded here as diverged, once per log entry.
+    noteCopiedEvent(host: string, seq: number, ev: { runId?: string; unitId?: string | null; kind?: string; detail?: string }): void {
+      if (typeof ev.runId !== "string" || ev.kind === "moved") return;
+      const run = store.run(ev.runId);
+      // Entries up to the move point were held before the adoption, so only later ones arrive here; the seq check
+      // is a guard, not reachable through replication (no mutation control).
+      if (!run || run.movedFrom !== host || run.movedTo || seq <= (run.movedFromSeq ?? 0)) return;
+      api.noteDiverged(ev.runId, host, [{ seq, kind: `${ev.kind}${ev.unitId ? ` ${ev.unitId}` : ""}`, detail: String(ev.detail ?? "").slice(0, 300) }]);
+    },
+
     noteDiverged(runId: string, from: string, events: { seq: number; kind: string; detail: string }[]): void {
       store.write((tx) => {
         tx.run(runId);

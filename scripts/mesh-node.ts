@@ -45,6 +45,7 @@ const ledger = ledgerUseCases({
   fetchEntries: snapshotFetcher(peerToken),
   onMovedAway: (runId, to, by, move) => { if (swarmRef().markMoved(runId, to, by, move)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
   hostLive: (host) => mesh.status().hosts.some((h) => h.name === host && h.status === "live"),
+  onCopiedEvent: (host, seq, ev) => swarmRef().noteCopiedEvent(host, seq, ev),
 });
 const swarm = swarmUseCases(new SwarmStore(store.db));
 const fleet = { screen: async () => "", status: async () => ({ sessions: [] }) } as never;
@@ -61,6 +62,7 @@ const round = async () => {
     for (const r of p.refused) if (r.kind !== "stale") console.warn(`pull ${p.host}: refused ${r.what}: ${r.message}`);
     if (p.accepted.length) console.log(`pull ${p.host}: ${p.accepted.join(", ")}`);
   }
+  for (const p of ledger.retryPendingMoves().pending) console.error(`log: copied move still not applied: ${p}`);
   const rec = await ledger.recoverOwnChain();
   if (!rec.done) console.warn(`log recovery pending: ${rec.failed.join("; ")}`);
   else if (rec.appended) console.log(`log recovery: ${rec.appended} own entries restored`);

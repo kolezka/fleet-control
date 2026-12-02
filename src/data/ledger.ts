@@ -8,8 +8,10 @@ import type { Head, LogEntry } from "../domain/ledger.ts";
 export const entryHash = (body: LogEntry) => createHash("sha256").update(canonicalJson(body)).digest("hex");
 
 export class LedgerStore {
-  constructor(private db: Database) {
+  // Public so wiring can check the swarm store shares it: a copied move is applied in the entry's transaction.
+  constructor(readonly db: Database) {
     db.run(`CREATE TABLE IF NOT EXISTS ledger_entries (host TEXT NOT NULL, seq INTEGER NOT NULL, hash TEXT NOT NULL, doc TEXT NOT NULL, PRIMARY KEY (host, seq))`);
+    db.run(`CREATE INDEX IF NOT EXISTS ledger_entries_type ON ledger_entries (json_extract(doc, '$.body.type'))`);
     db.run(`CREATE TABLE IF NOT EXISTS ledger_cursors (name TEXT PRIMARY KEY, value INTEGER NOT NULL)`);
   }
 
@@ -78,6 +80,20 @@ export class LedgerStore {
 
   cursor(name: string): number {
     return this.db.query<{ value: number }, [string]>("SELECT value FROM ledger_cursors WHERE name = ?").get(name)?.value ?? 0;
+  }
+
+  // Cursor names with a prefix, for work kept for a later round (a copied move that could not be applied).
+  cursorsWithPrefix(prefix: string): string[] {
+    return this.db.query<{ name: string }, [string]>("SELECT name FROM ledger_cursors WHERE substr(name, 1, length(?1)) = ?1 ORDER BY name").all(prefix).map((r) => r.name);
+  }
+
+  deleteCursor(name: string): void {
+    this.db.query("DELETE FROM ledger_cursors WHERE name = ?").run(name);
+  }
+
+  entry(host: string, seq: number): Signed<LogEntry> | null {
+    const r = this.db.query<{ doc: string }, [string, number]>("SELECT doc FROM ledger_entries WHERE host = ? AND seq = ?").get(host, seq);
+    return r ? JSON.parse(r.doc) : null;
   }
 
   setCursor(name: string, value: number): void {

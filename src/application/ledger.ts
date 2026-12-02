@@ -3,8 +3,8 @@
 // signature, member key, and link to the previous entry. Swarm events are mirrored into the own chain, and
 // operator-signed gate decisions are applied to a run held here and logged, so their proof travels with the log.
 import { acceptGate, acceptRehome, checkLink, GENESIS, MAX_DATA_BYTES, parseEntry, parseRehome, type GateDecision, type Head, type LogEntry, type RehomeDecision } from "../domain/ledger.ts";
-import { leaseLive, type MoveMark, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
-import { keyForEntry, MeshError, type Membership, type Signed } from "../domain/mesh.ts";
+import { type MoveMark, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
+import { canonicalJson, keyForEntry, MeshError, type Membership, type Signed } from "../domain/mesh.ts";
 import { createHash } from "node:crypto";
 import { verifySigned, type Signer } from "../data/host-key.ts";
 import { entryHash, type LedgerStore } from "../data/ledger.ts";
@@ -25,7 +25,13 @@ export type PullOutcome = { peer: string; ok: boolean; error: string } & LedgerR
 // Current state of a run and its units, logged next to swarm events (only what changed) so another host can
 // take the run over.
 export type SwarmSnapshot = (runId: string) => { run: SwarmRun; units: WorkUnit[] } | null;
-const canon = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
+const canon = (v: unknown) => createHash("sha256").update(canonicalJson(v)).digest("hex");
+// A run snapshot names its units by count and one digest over (id, unit hash) pairs sorted by id, so its size
+// does not grow with the number of units.
+const unitsDigest = (pairs: [string, string][]) => canon([...pairs].sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)));
+// Clocks of two hosts may differ by this much; a coordinator lease is treated as live this much longer.
+const LEASE_SKEW_MS = 30_000;
+const PENDING_MOVE = "move-pending:";
 
 export function ledgerUseCases(deps: {
   store: LedgerStore;
@@ -34,11 +40,16 @@ export function ledgerUseCases(deps: {
   self: { name: string; signer: Signer };
   fetchEntries: FetchEntries;
   now?: () => Date;
-  // Called for each copied entry that records a run moved off this host, after its operator signature checks.
-  // Runs inside the transaction that stores the entry; a throw rolls the entry back.
+  // Called for each copied entry that records a run moved to another host, after its operator signature checks.
+  // Runs inside the transaction that stores the entry, on the same database. A throw is kept as pending work
+  // and retried each round (retryPendingMoves), so one bad run never stops replication of that host's chain.
   onMovedAway?: (runId: string, to: string, by: string, move: MoveMark) => void;
+  // Called for each copied swarm event, so a host that took a run over can report writes its old host made
+  // after the move point when they arrive (after a partition heals). Same transaction as the entry.
+  onCopiedEvent?: (host: string, seq: number, event: { runId?: string; unitId?: string | null; kind?: string; detail?: string }) => void;
   // Whether a member host's capability descriptor is live now. A run is not moved off a host that is.
-  hostLive?: (host: string) => boolean;
+  // This is this host's view: a host that is up but cut off from here looks lost (see docs, partitions).
+  hostLive: (host: string) => boolean;
 }) {
   const { store, self } = deps;
   // Hash of the last snapshot logged per run and unit in this process, so unchanged state is not logged again.
@@ -61,7 +72,7 @@ export function ledgerUseCases(deps: {
   // all of its units were logged before it.
   const logRun = (snap: { run: SwarmRun; units: WorkUnit[] }) => {
     for (const u of snap.units) logSnapshot(`unit:${u.runId}/${u.id}`, "swarm.unit", { unit: u });
-    const manifest = Object.fromEntries(snap.units.map((u) => [u.id, canon({ unit: u })]));
+    const manifest = { count: snap.units.length, digest: unitsDigest(snap.units.map((u) => [u.id, canon({ unit: u })])) };
     logSnapshot(`run:${snap.run.id}`, "swarm.run", { run: snap.run, manifest });
   };
   const now = deps.now ?? (() => new Date());
@@ -98,7 +109,21 @@ export function ledgerUseCases(deps: {
       throw new MeshError("fork", `peer offered ${self.name}#${entry.seq}, which differs from what this host wrote`);
     }
     return store.put({ ...signed, body: entry }, hash, (head, held) => checkLink(head, held, entry, hash, signed.signer, keyForEntry(deps.membership(), entry.host, entry.seq)),
-      entry.type === "swarm.rehome" ? () => movedAway(entry) : undefined);
+      entry.type === "swarm.rehome" ? () => applyOrKeep(entry) : entry.type === "swarm.event" && deps.onCopiedEvent ? () => copiedEvent(entry) : undefined);
+  };
+
+  const copiedEvent = (entry: LogEntry) => {
+    try { deps.onCopiedEvent?.(entry.host, entry.seq, entry.data as { runId?: string }); }
+    catch (e) { console.warn(`ledger: event ${entry.host}#${entry.seq} not checked for divergence: ${e instanceof Error ? e.message : String(e)}`); }
+  };
+
+  // Applies a copied move now, or keeps it for a later round when applying throws. The entry is stored either way.
+  const applyOrKeep = (entry: LogEntry) => {
+    try { movedAway(entry); }
+    catch (e) {
+      store.setCursor(`${PENDING_MOVE}${entry.host}#${entry.seq}`, 1);
+      console.error(`ledger: move in ${entry.host}#${entry.seq} not applied yet, kept for retry: ${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   // A rehome entry logged by the host a run was moved to. Any host holding that run marks its copy moved when
@@ -219,6 +244,21 @@ export function ledgerUseCases(deps: {
     },
     logGate: (signed: Signed<unknown>, outcome: string) => append("swarm.gate", { decision: signed, outcome }),
 
+    // Copied moves that could not be applied when they arrived. Each round tries them again; one that applies
+    // (or is a no-op now) is cleared. Returns what is still pending.
+    retryPendingMoves(): { pending: string[] } {
+      const pending: string[] = [];
+      for (const name of store.cursorsWithPrefix(PENDING_MOVE)) {
+        const [host, seq] = name.slice(PENDING_MOVE.length).split("#");
+        const e = store.entry(host!, Number(seq));
+        try {
+          if (e) movedAway(e.body);
+          store.deleteCursor(name);
+        } catch (err) { pending.push(`${host}#${seq}: ${err instanceof Error ? err.message : String(err)}`); }
+      }
+      return { pending };
+    },
+
     // Checks a rehome decision for this host and finds the run in the lost host's chain as of the entry the
     // operator named: the latest run and unit snapshots at or before that seq. The copy held here must contain
     // exactly that entry, so the operator and this host mean the same history.
@@ -229,7 +269,7 @@ export function ledgerUseCases(deps: {
       if (!held) throw new MeshError("stale", `this host does not hold ${decision.from}#${decision.fromSeq} yet; wait for replication`);
       if (held.hash !== decision.fromHash) throw new MeshError("fork", `${decision.from}#${decision.fromSeq} held here has another hash than the decision names`);
       // A run can only be moved off a host that is not answering; otherwise both copies would take writes.
-      if (deps.hostLive?.(decision.from)) throw new MeshError("forbidden", `${decision.from} is live; a run is moved only off a host that is lost`);
+      if (deps.hostLive(decision.from)) throw new MeshError("forbidden", `${decision.from} is live; a run is moved only off a host that is lost`);
       // Every move of this run held here must be older than this one, and `from` must be where the latest
       // of them put it (or the run never moved).
       const mark = { issuedAt: decision.issuedAt, sig: signed.sig };
@@ -245,30 +285,35 @@ export function ledgerUseCases(deps: {
       if (latest && latest.d.to !== decision.from) throw new MeshError("invalid", `run ${decision.runId} was last moved to ${latest.d.to}, not ${decision.from}`);
       // Newest complete snapshot at or before fromSeq: a run snapshot whose manifest matches the unit snapshots
       // logged before it. Scans back from fromSeq a page at a time.
+      // Reads the source's whole held chain once: the state to take over is the newest complete snapshot at or
+      // before fromSeq; the lease check uses the newest run snapshot held at any seq, so naming an older entry
+      // cannot get past a coordinator that renewed later.
       const units = new Map<string, { unit: WorkUnit; h: string }>();
-      const entries: Signed<LogEntry>[] = [];
-      for (let after = 0; after < decision.fromSeq; ) {
-        const page = store.entriesAfter(decision.from, after, PAGE);
-        if (!page.entries.length) break;
-        for (const e of page.entries) { if (e.body.seq > decision.fromSeq) break; entries.push(e); after = e.body.seq; }
-        if (!page.more) break;
-      }
       let found: { run: SwarmRun; units: WorkUnit[] } | null = null;
-      for (const e of entries) {
-        const data = e.body.data as { run?: SwarmRun; unit?: WorkUnit; manifest?: Record<string, string>; key?: string };
-        if (e.body.type === "swarm.unit" && data.unit?.runId === decision.runId) units.set(data.unit.id, { unit: data.unit, h: canon({ unit: data.unit }) });
-        if (e.body.type === "swarm.snapshot_too_big" && data.key?.startsWith(`unit:${decision.runId}/`)) units.delete(data.key.slice(`unit:${decision.runId}/`.length));
-        if (e.body.type === "swarm.run" && data.run?.id === decision.runId && data.manifest && typeof data.manifest === "object") {
-          const ids = Object.keys(data.manifest);
-          const complete = ids.length === units.size && ids.every((id) => units.get(id)?.h === data.manifest![id]);
-          // A run snapshot that does not match the units before it is skipped; the last complete one stands.
-          if (complete) found = { run: data.run, units: ids.map((id) => units.get(id)!.unit) };
+      let newest: SwarmRun | null = null;
+      for (let after = 0; ; ) {
+        const page = store.entriesAfter(decision.from, after, PAGE);
+        for (const e of page.entries) {
+          after = e.body.seq;
+          const data = e.body.data as { run?: SwarmRun; unit?: WorkUnit; manifest?: { count?: unknown; digest?: unknown }; key?: string };
+          if (e.body.type === "swarm.run" && data.run?.id === decision.runId) newest = data.run;
+          if (e.body.seq > decision.fromSeq) continue;
+          if (e.body.type === "swarm.unit" && data.unit?.runId === decision.runId) units.set(data.unit.id, { unit: data.unit, h: canon({ unit: data.unit }) });
+          if (e.body.type === "swarm.snapshot_too_big" && data.key?.startsWith(`unit:${decision.runId}/`)) units.delete(data.key.slice(`unit:${decision.runId}/`.length));
+          if (e.body.type === "swarm.run" && data.run?.id === decision.runId && data.manifest && typeof data.manifest === "object") {
+            const pairs = [...units].map(([id, x]) => [id, x.h] as [string, string]);
+            const complete = data.manifest.count === units.size && data.manifest.digest === unitsDigest(pairs);
+            // A run snapshot that does not match the units before it is skipped; the last complete one stands.
+            if (complete) found = { run: data.run, units: [...units.values()].map((x) => x.unit) };
+          }
+          if (e.body.type === "swarm.snapshot_too_big" && data.key === `run:${decision.runId}`) found = null;
         }
-        if (e.body.type === "swarm.snapshot_too_big" && data.key === `run:${decision.runId}`) found = null;
+        if (!page.more || !page.entries.length) break;
       }
       if (!found) throw new MeshError("invalid", `${decision.from}'s log up to #${decision.fromSeq} holds no complete snapshot of run ${decision.runId}; name a later entry or check for snapshots too big to log`);
-      // A coordinator lease that was live at the snapshot and is still live now means the run may be moving.
-      if (found.run.coordinator && leaseLive(found.run.coordinator, now())) throw new MeshError("stale", `coordinator lease of run ${decision.runId} runs until ${found.run.coordinator.expiresAt}; wait for it to end`);
+      // A coordinator lease still live (with clock skew allowed) means the run may be moving on its host.
+      const lease = (newest ?? found.run).coordinator;
+      if (lease && new Date(lease.expiresAt).getTime() + LEASE_SKEW_MS > now().getTime()) throw new MeshError("stale", `coordinator lease of run ${decision.runId} runs until ${lease.expiresAt} (plus ${LEASE_SKEW_MS / 1000} s for clock skew); wait for it to end`);
       return { decision, signed, run: found.run, units: found.units };
     },
 

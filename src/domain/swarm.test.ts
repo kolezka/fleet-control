@@ -472,7 +472,7 @@ describe("taking over a run on another host", () => {
   const unit = (id: string, state: WorkUnit["state"], runId = "r1"): WorkUnit => ({ id, runId, title: id, ownedPaths: [id], dependsOn: [], verify: "true", state, epoch: state === "offered" ? 0 : 1, lease: state === "leased" || state === "running" ? { holder: "w1", incarnation: "i1", epoch: 1, expiresAt: T0.toISOString() } : null, fixRounds: 0, branch: null, commit: null, verifiedCommit: null, mergeCommit: null } as WorkUnit);
   test("the run arrives frozen without a coordinator, and leased or running units end unknown", () => {
     const run = { ...newRun("r1", task, T0, "coord"), state: "running" as const, coordinatorEpoch: 3, coordinator: { holder: "coord", incarnation: "i1", epoch: 3, expiresAt: T0.toISOString() } };
-    const { run: r, units, ended } = adoptRun(run, [unit("a", "offered"), unit("b", "leased"), unit("c", "running"), unit("d", "submitted")], "ws4", MARK);
+    const { run: r, units, ended } = adoptRun(run, [unit("a", "offered"), unit("b", "leased"), unit("c", "running"), { ...unit("d", "submitted"), branch: "w1/d", commit: "c".repeat(40) }], "ws4", MARK);
     expect(r).toMatchObject({ state: "frozen", frozenFrom: "running", coordinator: null, coordinatorEpoch: 3, movedFrom: "ws4" });
     expect(units.map((u) => [u.id, u.state, u.lease, u.epoch])).toEqual([["a", "offered", null, 0], ["b", "outcome_unknown", null, 1], ["c", "outcome_unknown", null, 1], ["d", "submitted", null, 1]]);
     expect(ended.map((u) => u.id)).toEqual(["b", "c"]);
@@ -504,6 +504,11 @@ describe("taking over a run on another host", () => {
       ["unknown dependency", run, [{ ...unit("a", "offered"), dependsOn: ["zz"] }]],
       ["path escape", run, [{ ...unit("a", "offered"), ownedPaths: ["../x"] }]],
       ["bad commit", run, [{ ...unit("a", "submitted"), commit: "x" }]],
+      ["frozen without frozenFrom", { ...run, state: "frozen" }, ok],
+      ["frozenFrom while running", { ...run, frozenFrom: "running" }, ok],
+      ["submitted without commit", run, [unit("a", "submitted")]],
+      ["verified with another verified commit", run, [{ ...unit("a", "verified"), branch: "w/a", commit: "c".repeat(40), verifiedCommit: "d".repeat(40) }]],
+      ["integrated without merge commit", run, [{ ...unit("a", "integrated"), branch: "w/a", commit: "c".repeat(40), verifiedCommit: "c".repeat(40) }]],
     ];
     for (const [why, r, us] of bad) expect([why, kind(() => checkRunSnapshot(r, us))]).toEqual([why, why === "limits over the ceiling" ? "budget" : "invalid"]);
     expect(kind(() => adoptRun({ ...run, spentUsd: -1 }, ok, "ws4", MARK))).toBe("invalid");
@@ -513,6 +518,7 @@ describe("taking over a run on another host", () => {
     const opActor = { role: "operator" as const, name: "op", incarnation: "-" };
     const u = { ...unit("a", "outcome_unknown"), epoch: 2 };
     expect(recordLateResult(run, u, opActor, null, "w1/a", "c".repeat(40), T0)).toMatchObject({ state: "submitted", branch: "w1/a", commit: "c".repeat(40), epoch: 2, lease: null });
+    expect(kind(() => recordLateResult({ ...run, coordinatorEpoch: 1, coordinator: { holder: "coord", incarnation: "c1", epoch: 1, expiresAt: at(600).toISOString() } }, u, { role: "coordinator", name: "coord", incarnation: "c1" }, 1, "w1/a", "c".repeat(40), T0))).toBe("forbidden");
     expect(kind(() => recordLateResult(run, unit("b", "running"), opActor, null, "w1/a", "c".repeat(40), T0))).toBe("state");
     expect(kind(() => recordLateResult(run, u, { role: "worker", name: "w1", incarnation: "i1" }, null, "w1/a", "c".repeat(40), T0))).toBe("forbidden");
     expect(kind(() => recordLateResult(run, u, opActor, null, "-x", "c".repeat(40), T0))).toBe("invalid");
