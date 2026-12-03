@@ -12,7 +12,9 @@ import { requestUseCases } from "./application/requests.ts";
 import { sessionReader } from "./application/sessions.ts";
 import { handleMcp, type ControlDeps } from "./mcp.ts";
 import { RequestError } from "./domain/requests.ts";
-import { RoleError } from "./domain/roles.ts";
+import { RoleError, requirePermission } from "./domain/roles.ts";
+import { SwarmError } from "./domain/swarm.ts";
+import { MeshError } from "./domain/mesh.ts";
 import { AgentError } from "./domain/agents.ts";
 import { agentUseCases, type AgentDeps } from "./application/agents.ts";
 import type { LeaseUseCases } from "./application/leases.ts";
@@ -105,6 +107,15 @@ function adminError(e: unknown): Response {
   return Response.json({ error: { kind: "unavailable", message } }, { status: 503 });
 }
 const forbidden = () => Response.json({ error: { kind: "forbidden", message: "cross-origin request" } }, { status: 403 });
+const swarmStatus: Record<SwarmError["kind"], number> = { invalid: 400, not_found: 404, stale_epoch: 409, lease_expired: 409, forbidden: 403, budget: 409, state: 409 };
+function swarmError(e: unknown): Response {
+  if (e instanceof SwarmError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: swarmStatus[e.kind] });
+  return commandError(e);
+}
+const meshStatus: Record<MeshError["kind"], number> = { invalid: 400, signature: 400, stale: 409, forbidden: 403, fork: 409 };
+const noLedger = () => Response.json({ error: { kind: "unavailable", message: "signed log not configured on this host" } }, { status: 503 });
+const noMesh = () => Response.json({ error: { kind: "unavailable", message: "mesh not configured on this host" } }, { status: 503 });
+const noSwarm = () => Response.json({ error: { kind: "unavailable", message: "swarm runs not configured" } }, { status: 503 });
 const noControl = () => Response.json({ error: { kind: "unavailable", message: "command queue not configured" } }, { status: 503 });
 
 // Writes from a browser must come from a page this service served. MCP clients send no Origin.
@@ -121,7 +132,7 @@ function sameOrigin(req: Request): boolean {
   return origin !== null && origin === new URL(req.url).origin;
 }
 
-type Routes = "/api/hosts" | "/" | "/login" | "/api/login" | "/logout" | "/api/whoami" | "/api/sessions" | "/api/sessions/:name/screen" | "/api/sessions/:name/terminal" | "/api/terminal" | "/api/commands" | "/api/commands/:id" | "/api/requests" | "/api/requests/:id/resolve" | "/api/agents" | "/api/agents/:name/stop" | "/api/sessions/:name/lease" | "/api/leases" | "/api/fleet/conf" | "/api/fleet/logs" | "/api/sessions/:name/restart" | "/api/fleet/sessions" | "/api/sessions/:name/start" | "/api/tokens" | "/api/tokens/:name/rotate" | "/api/tokens/:name/revoke" | "/api/token/replace" | "/api/token/revoke" | "/api/settings" | "/api/service" | "/api/service/restart" | "/api/service/update" | "/api/watchdog" | "/api/fleet/move" | "/api/files" | "/api/infra" | "/api/infra/renew" | "/api/infra/services/:name/restart" | "/mcp";
+type Routes = "/api/hosts" | "/" | "/login" | "/api/login" | "/logout" | "/api/whoami" | "/api/sessions" | "/api/sessions/:name/screen" | "/api/sessions/:name/terminal" | "/api/terminal" | "/api/commands" | "/api/commands/:id" | "/api/requests" | "/api/requests/:id/resolve" | "/api/swarm/runs" | "/api/swarm/runs/:id" | "/api/swarm/runs/:id/gate" | "/api/mesh/snapshot" | "/api/mesh/status" | "/api/mesh/membership" | "/api/ledger/heads" | "/api/ledger/entries" | "/api/swarm/runs/:id/signed-gate" | "/api/swarm/runs/:id/rehome" | "/api/agents" | "/api/agents/:name/stop" | "/api/sessions/:name/lease" | "/api/leases" | "/api/fleet/conf" | "/api/fleet/logs" | "/api/sessions/:name/restart" | "/api/fleet/sessions" | "/api/sessions/:name/start" | "/api/tokens" | "/api/tokens/:name/rotate" | "/api/tokens/:name/revoke" | "/api/token/replace" | "/api/token/revoke" | "/api/settings" | "/api/service" | "/api/service/restart" | "/api/service/update" | "/api/watchdog" | "/api/fleet/move" | "/api/files" | "/api/infra" | "/api/infra/renew" | "/api/infra/services/:name/restart" | "/mcp";
 
 export type Peer = { name: string; url: string };
 
@@ -344,6 +355,156 @@ export function serve(deps: Parameters<typeof createApp>[0] & { terminal?: Termi
       },
       "/api/whoami": { GET: guard((_req, _s, who) => Response.json({ principal: who?.name ?? null, role: who?.role ?? null, auth: Boolean(auth) })) },
       "/api/sessions": { GET: guard(() => app.sessions()) },
+      // Swarm runs: read for anyone signed in. Incarnation tokens are never part of a run or its events.
+      "/api/swarm/runs": {
+        GET: guard(() => {
+          const swarm = control?.swarm;
+          if (!swarm) return noSwarm();
+          try { return Response.json({ runs: swarm.list(200), total: swarm.count() }, { headers: { "cache-control": "no-store" } }); } catch (e) { return swarmError(e); }
+        }),
+      },
+      "/api/swarm/runs/:id": {
+        GET: guard((req) => {
+          const swarm = control?.swarm;
+          if (!swarm) return noSwarm();
+          try {
+            const view = swarm.inspect(req.params.id);
+            const events = swarm.recentEvents(req.params.id, 50);
+            return Response.json({ ...view, events }, { headers: { "cache-control": "no-store" } });
+          } catch (e) { return swarmError(e); }
+        }),
+      },
+      // A human gate answer from the page: operator only, same origin, bound to the run state the page showed.
+      "/api/swarm/runs/:id/gate": {
+        POST: guard(async (req, _s, who) => {
+          const swarm = control?.swarm;
+          if (!swarm) return noSwarm();
+          if (!originAllowed(req) || req.headers.get("origin") === null) return forbidden();
+          try {
+            requirePermission(who ?? undefined, "answer");
+            const body: unknown = await req.json();
+            if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: { kind: "invalid", message: "body must be an object" } }, { status: 400 });
+            const b = body as Record<string, unknown>;
+            if (typeof b.move !== "string" || typeof b.expectedState !== "string" || typeof b.expectedRevision !== "number") return Response.json({ error: { kind: "invalid", message: "move, expectedState and expectedRevision are required" } }, { status: 400 });
+            const note = typeof b.note === "string" ? b.note.slice(0, 4000) : "";
+            try {
+              return Response.json(swarm.answerGate({ kind: "operator", name: who?.name ?? "web-ui" }, req.params.id, b.move, { state: b.expectedState, revision: b.expectedRevision }, note));
+            } catch (e) {
+              if (e instanceof SwarmError) {
+                // The note is best effort; the caller gets the refusal it caused, not a logging error.
+                try { swarm.noteRefusedAnswer(req.params.id, who?.name ?? "web-ui", b.move, e.message); }
+                catch (noteError) { console.warn(`swarm: could not log refused answer on ${req.params.id}: ${noteError instanceof Error ? noteError.message : String(noteError)}`); }
+              }
+              throw e;
+            }
+          } catch (e) {
+            if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
+            return swarmError(e);
+          }
+        }),
+      },
+      // Mesh documents. Every one is signed and checked again by whoever receives it, so reading them needs only a sign-in.
+      "/api/mesh/snapshot": {
+        GET: guard(() => (control?.mesh ? Response.json(control.mesh.snapshot(), { headers: { "cache-control": "no-store" } }) : noMesh())),
+      },
+      "/api/mesh/status": {
+        GET: guard(() => (control?.mesh ? Response.json(control.mesh.status(), { headers: { "cache-control": "no-store" } }) : noMesh())),
+      },
+      // Signed logs. Every entry is signed and chained, and whoever copies it checks it again, so a sign-in is enough to read.
+      "/api/ledger/heads": {
+        GET: guard(() => (control?.ledger ? Response.json({ heads: control.ledger.heads() }, { headers: { "cache-control": "no-store" } }) : noLedger())),
+      },
+      "/api/ledger/entries": {
+        GET: guard((req) => {
+          const ledger = control?.ledger;
+          if (!ledger) return noLedger();
+          const q = new URL(req.url).searchParams;
+          const host = q.get("host") ?? "";
+          const after = Number(q.get("after") ?? "0"), limit = Number(q.get("limit") ?? "200");
+          if (!/^[A-Za-z0-9._-]{1,64}$/.test(host) || !Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1) {
+            return Response.json({ error: { kind: "invalid", message: "host, after and limit must be a host name and non-negative integers" } }, { status: 400 });
+          }
+          return Response.json(ledger.entries(host, after, limit), { headers: { "cache-control": "no-store" } });
+        }),
+      },
+      // A gate decision signed by the operator key. The signature is the authority, so any host holding the run
+      // applies it, and the signed decision goes into this host's log. Delivering it needs only an agent token.
+      "/api/swarm/runs/:id/signed-gate": {
+        POST: guard(async (req, _s, who) => {
+          const swarm = control?.swarm, ledger = control?.ledger;
+          if (!swarm) return noSwarm();
+          if (!ledger) return noLedger();
+          if (!originAllowed(req)) return forbidden();
+          try {
+            requirePermission(who ?? undefined, "write");
+            const { decision, signed } = ledger.checkGate(await req.json());
+            if (decision.runId !== req.params.id) return Response.json({ error: { kind: "invalid", message: "decision is for another run" } }, { status: 400 });
+            // Refuse before moving anything when the decision could not be logged; then move and log together.
+            const why = ledger.writable();
+            if (why) return Response.json({ error: { kind: "unavailable", message: why } }, { status: 503 });
+            const key = `${signed.signer.slice(0, 8)}… sig ${signed.sig.slice(0, 8)}…`;
+            const run = swarm.answerGate({ kind: "operator", name: `operator key ${key} via ${who?.name ?? "loopback"}` }, decision.runId, decision.move, { state: decision.expectedState, revision: decision.expectedRevision }, decision.note,
+              () => { ledger.logGate(signed, `${decision.move} applied at revision ${decision.expectedRevision}`); });
+            return Response.json(run);
+          } catch (e) {
+            if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
+            if (e instanceof MeshError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: meshStatus[e.kind] });
+            return swarmError(e);
+          }
+        }),
+      },
+      // Takes over a run whose host is lost, by an operator-signed decision naming the lost host's log entry to
+      // take it from. The run arrives frozen here; the operator then transfers its coordinator lease.
+      "/api/swarm/runs/:id/rehome": {
+        POST: guard(async (req, _s, who) => {
+          const swarm = control?.swarm, ledger = control?.ledger;
+          if (!swarm) return noSwarm();
+          if (!ledger) return noLedger();
+          if (!originAllowed(req)) return forbidden();
+          try {
+            requirePermission(who ?? undefined, "write");
+            const { decision, signed, run, units } = ledger.checkRehome(await req.json());
+            if (decision.runId !== req.params.id) return Response.json({ error: { kind: "invalid", message: "decision is for another run" } }, { status: 400 });
+            const why = ledger.writable();
+            if (why) return Response.json({ error: { kind: "unavailable", message: why } }, { status: 503 });
+            const key = `${signed.signer.slice(0, 8)}… sig ${signed.sig.slice(0, 8)}…`;
+            swarm.adopt({ kind: "operator", name: `operator key ${key} via ${who?.name ?? "loopback"}` }, { run, units }, decision.from, { issuedAt: decision.issuedAt, sig: signed.sig }, decision.note,
+              () => {
+                ledger.logRehome(signed, `run ${decision.runId} taken over from ${decision.from}#${decision.fromSeq}`);
+                // Writes the old host made to its copy after the cut, already copied here, are reported on the run
+                // in the same transaction; later ones are reported as they arrive (noteCopiedEvent).
+                const diverged = ledger.divergedAfter(decision.from, decision.fromSeq, decision.runId);
+                if (diverged.length) swarm.noteDiverged(decision.runId, decision.from, diverged);
+              }, decision.fromSeq);
+            return Response.json(swarm.inspect(decision.runId));
+          } catch (e) {
+            if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
+            if (e instanceof MeshError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: meshStatus[e.kind] });
+            return swarmError(e);
+          }
+        }),
+      },
+      // A new membership: an operator token to deliver it, and the operator key's signature for it to count.
+      "/api/mesh/membership": {
+        POST: guard(async (req, _s, who) => {
+          const mesh = control?.mesh;
+          if (!mesh) return noMesh();
+          if (!originAllowed(req)) return forbidden();
+          try {
+            requirePermission(who ?? undefined, "answer");
+            const doc: unknown = await req.json();
+            if ((doc as { body?: { kind?: unknown } } | null)?.body?.kind !== "membership") return Response.json({ error: { kind: "invalid", message: "only a signed membership document is accepted here" } }, { status: 400 });
+            const r = mesh.receive([doc]);
+            const refused = r.refused[0];
+            if (refused) return Response.json({ error: { kind: refused.kind, message: refused.message } }, { status: refused.kind === "error" ? 400 : meshStatus[refused.kind] });
+            return Response.json({ accepted: r.accepted, status: mesh.status() });
+          } catch (e) {
+            if (e instanceof SyntaxError) return Response.json({ error: { kind: "invalid", message: "body is not JSON" } }, { status: 400 });
+            if (e instanceof MeshError) return Response.json({ error: { kind: e.kind, message: e.message } }, { status: meshStatus[e.kind] });
+            return commandError(e);
+          }
+        }),
+      },
       // Managed Claude Code agents: list for anyone signed in, start and stop for an operator.
       "/api/agents": {
         GET: guard(async (_req, _s, who) => {

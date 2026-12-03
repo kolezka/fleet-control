@@ -93,3 +93,7 @@ a.hostbutton:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .fleetadmin #fileText { width: 100%; font-family: var(--mono); font-size: 12px; }
 .fleetadmin .servicesteps { margin: 6px 0 0; padding-left: 18px; font: 12px/1.5 var(--mono, ui-monospace, monospace); color: var(--muted); max-height: 180px; overflow: auto; }
 .fleetadmin .servicesteps li:first-child { list-style: none; margin-left: -18px; color: var(--ink); }
+/* Swarm run ids: buttons that read as links in the panel list. */
+.linkish{background:none;border:0;padding:0;font:inherit;color:var(--accent);cursor:pointer;text-decoration:underline}
+.linkish[aria-current="true"]{font-weight:600}
+#swarmRows li{display:flex;gap:6px;flex-wrap:wrap;align-items:baseline}#swarmGate{flex-wrap:wrap}#swarmConfirm{width:100%;font:11px var(--mono)}

@@ -45,6 +45,11 @@
           <div class="coordinationbody">
             <section class="request" id="requests" aria-live="polite"></section>
             <section class="workflow"><div class="sectionheading"><h3>Workflow</h3><small id="runName"></small></div><p id="phaseState" class="phase-note">No run registered on this service.</p><ol id="workflowSteps"></ol></section>
+            <details class="exchange agents" id="swarmBox" hidden open><summary>Swarm runs</summary><ol id="swarmRows"></ol><p id="swarmListStatus" class="fineprint"></p>
+              <div id="swarmRun" hidden><div class="exchangemeta"><strong id="swarmRunTitle"></strong><time id="swarmRunState"></time></div><p id="swarmRunMeta"></p><ol id="swarmUnits"></ol>
+                <div id="swarmGate" class="requestactions"></div><label for="swarmConfirm" id="swarmConfirmLabel" class="fineprint" hidden>Type the run id to confirm</label><input id="swarmConfirm" autocomplete="off" spellcheck="false" hidden>
+                <p id="swarmGateStatus" class="fineprint" aria-live="polite"></p><details><summary>Events</summary><ol id="swarmEvents"></ol></details></div>
+            </details>
             <details class="exchange agents" id="agentsBox" open><summary>Agents</summary><ol id="agentRows"></ol><p id="agentListStatus" class="fineprint"></p>
               <form id="agentForm" class="agentform">
                 <label for="agentName">Name</label><input id="agentName" maxlength="34" placeholder="fc-review" autocomplete="off" spellcheck="false">

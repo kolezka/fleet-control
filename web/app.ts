@@ -12,6 +12,7 @@ import {
   interpretResponse, paneKey, parseCoord, terminalClosedText, parseHostList, parseSessions, selectHost, selectSession, selectedHostState, sendGate, setDraft, setHosts,
 } from "./host-state.ts";
 import { type AdminView, changeable, moveGate, parseMove, draftOf, emptyAdmin, fileDirty, fileGate, fileName, fillStart, hostGate, infraGate, parentIn, parseConf, parseFileOpen, parseFileRoots, parseInfra, parseRestartable, parseService, parseSettings, parseTokens, parseWatchdog, restartable, restartGate, saveGate, serviceGate, serviceWord, settingsBody, settingsGate, startCommandGate, tokenGate, watchdogGate } from "./fleet-admin.ts";
+import { armConfirmed, armMatches, keepArm, listFailure, type ConfirmArm, GATE_LABEL, gateMoves, needsConfirm, parseRunList, parseRunView, spendLine, stateText, unitLine, type GateMove, type SwarmRunRow, type SwarmRunView } from "./swarm.ts";
 import { type AgentForm, type AgentKind, type AgentList, KIND_LABEL, agentStateText, canStop, kindsOf, modelsFor, parseAgents, settling, startGate } from "./agents.ts";
 
 import { applyAppearance, preferenceOptions, readPreferences, savePreferences, type Preference } from "./studio-prefs.ts";
@@ -682,6 +683,102 @@ function renderAgents(h: HostState | undefined) {
   $("agentGate").textContent = gate.ok ? `Start on ${h.info.name}` : gate.reason;
   ($("agentStart") as HTMLButtonElement).disabled = !gate.ok;
   $("agentStatus").textContent = v.notice;
+}
+
+// Swarm runs on the selected host: read for anyone signed in, gate answers for an operator.
+type SwarmView = { runs: SwarmRunRow[] | null; total: number; status: "loading" | "ready" | "unknown" | "absent"; error: string; selected: string; run: SwarmRunView | null; runError: string; busy: boolean; notice: string; arm: ConfirmArm | null; gen: number };
+const swarmViews = new Map<string, SwarmView>();
+function swarmView(hostId: string): SwarmView {
+  let v = swarmViews.get(hostId);
+  if (!v) { v = { runs: null, total: 0, status: "loading", error: "", selected: "", run: null, runError: "", busy: false, notice: "", arm: null, gen: 0 }; swarmViews.set(hostId, v); }
+  return v;
+}
+
+function renderSwarm(h: HostState | undefined) {
+  const box = $("swarmBox");
+  if (!h || h.info.supervisor) { box.hidden = true; return; }
+  const v = swarmView(h.info.id);
+  // A host without swarm runs shows nothing; the panel stays as it was.
+  box.hidden = v.status === "absent" || (v.status === "loading" && !v.runs);
+  if (box.hidden) return;
+  setHtml($("swarmRows"), (v.runs ?? []).map(r => '<li><button type="button" class="linkish" data-swarm-run="' + esc(r.id) + '" data-swarm-host="' + esc(h.info.id) + '"' + (r.id === v.selected ? ' aria-current="true"' : '') + '>' + esc(r.id) + '</button> <span>' + esc(stateText(r.state)) + ' · ' + esc(spendLine(r)) + '</span></li>').join(''));
+  $("swarmListStatus").textContent = v.status === "unknown" ? `Swarm runs unknown: ${v.error}.` : v.runs && v.runs.length === 0 ? `No swarm runs on ${h.info.name}.` : v.runs && v.total > v.runs.length ? `Newest ${v.runs.length} of ${v.total} runs.` : "";
+  const view = v.run && v.run.run.id === v.selected ? v.run : null;
+  $("swarmRun").hidden = !v.selected;
+  if (!v.selected) return;
+  $("swarmRunTitle").textContent = view ? `${view.run.id}: ${view.run.title}` : v.selected;
+  $("swarmRunState").textContent = view ? stateText(view.run.state) : v.runError ? "unknown" : "reading";
+  $("swarmRunMeta").textContent = view ? `coordinator ${view.run.coordinator || "none"} · reviewer ${view.run.reviewer ?? "not named"} · ${spendLine(view.run)}` : v.runError ? `Run unknown: ${v.runError}` : "";
+  setHtml($("swarmUnits"), (view?.units ?? []).map(u => '<li><p>' + esc(unitLine(u)) + '</p><span class="receipt">' + esc(u.title) + '</span></li>').join(''));
+  setHtml($("swarmEvents"), (view?.events ?? []).slice().reverse().map(e => '<li><div class="exchangemeta"><strong>' + esc(e.kind + (e.unitId ? ' ' + e.unitId : '')) + '</strong><time>' + esc(time(e.at)) + '</time></div><p>' + esc(e.actor + (e.detail ? ': ' + e.detail : '')) + '</p></li>').join(''));
+  const moves = view ? gateMoves(view.run.state) : [];
+  const armed = view ? moves.find(m => needsConfirm(m) && armMatches(v.arm, view.run.id, m, view.run.revision)) : undefined;
+  setHtml($("swarmGate"), moves.map(m => {
+    // A confirmed move is armed by its first click, then sent by a second click once the run id is typed.
+    const blocked = v.busy || (!!armed && m === armed && !armConfirmed(v.arm, view!.run.id, m, view!.run.revision));
+    return '<button type="button"' + (m === "stop" || m === "reject" || m === "reject_decomposition" ? ' class="destructive"' : '') + ' data-swarm-gate="' + m + '" data-swarm-host="' + esc(h.info.id) + '" data-swarm-state="' + esc(view!.run.state) + '" data-swarm-revision="' + view!.run.revision + '"' + (blocked ? ' disabled' : '') + '>' + esc(m === armed ? `${GATE_LABEL[m]}: confirm` : GATE_LABEL[m]) + '</button>';
+  }).join(''));
+  $("swarmConfirm").hidden = $("swarmConfirmLabel").hidden = !armed;
+  if (armed) $("swarmConfirmLabel").textContent = `Type ${view!.run.id} to ${GATE_LABEL[armed].toLowerCase()}`;
+  const typed = v.arm?.text ?? "";
+  if (($("swarmConfirm") as HTMLInputElement).value !== typed) ($("swarmConfirm") as HTMLInputElement).value = typed;
+  $("swarmGateStatus").textContent = v.notice;
+}
+
+async function refreshSwarm(hostId: string) {
+  const host = fleet.hosts[hostId]?.info;
+  if (!host || host.supervisor) return;
+  const v = swarmView(hostId);
+  // Answers from an older read, or for a run no longer selected, are dropped so they cannot overwrite newer ones.
+  const gen = ++v.gen;
+  const selected = v.selected;
+  const { status, outcome } = await hostCall(host, "/swarm/runs");
+  const one = selected ? await hostCall(host, `/swarm/runs/${encodeURIComponent(selected)}`) : null;
+  if (gen !== v.gen) return;
+  if (outcome.ok) {
+    const list = parseRunList(outcome.data);
+    if (list) { v.runs = list.runs; v.total = list.total; v.status = "ready"; v.error = ""; }
+    else { v.status = "unknown"; v.error = "malformed answer"; }
+  } else if (listFailure(status, outcome.message) === "absent") { v.runs = null; v.status = "absent"; }
+  else { v.status = "unknown"; v.error = outcome.message; }
+  if (one && selected === v.selected) {
+    if (one.outcome.ok) {
+      const run = parseRunView(one.outcome.data);
+      if (run) { v.run = run; v.runError = ""; } else { v.run = null; v.runError = "malformed answer"; }
+    } else { v.run = null; v.runError = one.outcome.message; }
+    v.arm = keepArm(v.arm, v.run?.run ?? null);
+  }
+  if (selectedHostState(fleet)?.info.id === hostId) renderSwarm(selectedHostState(fleet));
+}
+
+async function answerSwarmGate(hostId: string, move: GateMove, expectedState: string, expectedRevision: number) {
+  const host = fleet.hosts[hostId]?.info;
+  const v = swarmView(hostId);
+  const runId = v.selected;
+  if (!host || !runId || v.busy) return;
+  if (needsConfirm(move) && !armConfirmed(v.arm, runId, move, expectedRevision)) {
+    // First click arms this one move on this revision; the second, after typing the id, sends it.
+    if (!armMatches(v.arm, runId, move, expectedRevision)) v.arm = { runId, move, revision: expectedRevision, text: "" };
+    v.notice = "";
+    renderSwarm(selectedHostState(fleet));
+    $("swarmConfirm").focus();
+    return;
+  }
+  v.busy = true;
+  v.gen++;
+  v.notice = `Sending "${GATE_LABEL[move]}" for ${runId}`;
+  renderSwarm(selectedHostState(fleet));
+  const { status, outcome } = await hostCall(host, `/swarm/runs/${encodeURIComponent(runId)}/gate`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ move, expectedState, expectedRevision }),
+  }, WRITE_TIMEOUT_MS);
+  v.busy = false;
+  v.arm = null;
+  if (status === 200) v.notice = `${runId}: ${GATE_LABEL[move]} recorded.`;
+  else if (status === 409) v.notice = `${runId} moved on before your answer; nothing changed. Check the run again.`;
+  else if (status === null || status >= 500) v.notice = `${host.name} did not answer clearly. Unknown whether ${runId} took the answer; read the run before answering again.`;
+  else v.notice = `${runId}: not recorded: ${outcome.ok ? "unexpected answer" : outcome.message}`;
+  renderSwarm(selectedHostState(fleet));
+  await refreshSwarm(hostId);
 }
 
 async function refreshAgents(hostId: string) {
@@ -1600,6 +1697,7 @@ function renderStudio() {
 }
 function render() {
   const h = selectedHostState(fleet);
+  renderSwarm(h);
   renderAgents(h);
   renderAdmin(h);
   renderChrome(h);
@@ -1696,6 +1794,7 @@ async function loadHostList() {
     void refreshAll("sessions");
     void refreshAll("coord");
     for (const id of fleet.order) void refreshAgents(id);
+    for (const id of fleet.order) void refreshSwarm(id);
     for (const id of fleet.order) void refreshAdmin(id);
   } catch {
     hostListError = "Cannot reach the host list. Host state is unknown.";
@@ -1731,6 +1830,18 @@ document.addEventListener("click", (e) => {
   if (b.id === 'navigationToggle') { setNavigation(!navigationOpen); return; }
   if (b.id === 'workspaceInspectorToggle') {
     workspaceInspectorOpen = !workspaceInspectorOpen; renderChrome(selectedHostState(fleet)); return;
+  }
+  if (b.dataset.swarmRun && b.dataset.swarmHost) {
+    const v = swarmView(b.dataset.swarmHost);
+    v.selected = v.selected === b.dataset.swarmRun ? "" : b.dataset.swarmRun;
+    v.run = null; v.runError = ""; v.notice = ""; v.arm = null;
+    renderSwarm(selectedHostState(fleet));
+    void refreshSwarm(b.dataset.swarmHost);
+    return;
+  }
+  if (b.dataset.swarmGate && b.dataset.swarmHost && b.dataset.swarmState && b.dataset.swarmRevision) {
+    void answerSwarmGate(b.dataset.swarmHost, b.dataset.swarmGate as GateMove, b.dataset.swarmState, Number(b.dataset.swarmRevision));
+    return;
   }
   if (b.dataset.view || b.dataset.host) setNavigation(false, true);
   if (b.dataset.pinSession) {
@@ -1821,6 +1932,7 @@ document.addEventListener("click", (e) => {
     void refresh(b.dataset.host, "sessions");
     void refresh(b.dataset.host, "coord");
     void refreshAgents(b.dataset.host);
+    void refreshSwarm(b.dataset.host);
     void refreshAdmin(b.dataset.host);
   }
 });
@@ -2065,6 +2177,15 @@ await loadHostList();
 const visible = () => !document.hidden;
 setInterval(() => { if (visible()) void refreshAll("coord"); }, 3000);
 setInterval(() => { if (visible()) void refreshAll("sessions"); }, 15000);
+// Swarm runs on the selected host every 5 s; other hosts are read when selected.
+setInterval(() => { const h = selectedHostState(fleet); if (visible() && h && !swarmView(h.info.id).busy) void refreshSwarm(h.info.id); }, 5000);
+$("swarmConfirm").addEventListener("input", () => {
+  const h = selectedHostState(fleet);
+  if (!h) return;
+  const v = swarmView(h.info.id);
+  if (v.arm) v.arm = { ...v.arm, text: ($("swarmConfirm") as HTMLInputElement).value };
+  renderSwarm(h);
+});
 // Agents are read every 15 s, or every 3 s on the selected host while one is starting or stopping.
 let agentTick = 0;
 setInterval(() => {

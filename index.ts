@@ -1,6 +1,6 @@
 // Host service. Requires FLEET_CONF. Loopback without auth by default; set FLEET_CONTROL_HOST
 // to another address only together with FLEET_CONTROL_TOKENS (see docs/installation.md).
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { agentSettingsFromEnv, fileRootsFromEnv, portFromEnv, reloadTokensOnHangup, serveOptionsFromEnv, tailnetOptionsFromEnv } from "./src/config.ts";
@@ -17,6 +17,15 @@ import { Requests } from "./src/data/requests.ts";
 import { observerForConf } from "./src/observe/claude.ts";
 import { serve, ViewerSlots } from "./src/server.ts";
 import { Store } from "./src/data/store.ts";
+import { SwarmStore } from "./src/data/swarm.ts";
+import { swarmUseCases } from "./src/application/swarm.ts";
+import { MeshStore } from "./src/data/mesh.ts";
+import { loadOrCreateHostKey, readPrivateFile } from "./src/data/host-key.ts";
+import { parseAddressPins, snapshotFetcher } from "./src/data/mesh-fetch.ts";
+import { meshUseCases } from "./src/application/mesh.ts";
+import { LedgerStore } from "./src/data/ledger.ts";
+import { ledgerUseCases } from "./src/application/ledger.ts";
+import { meshSettingsFromEnv } from "./src/mesh-config.ts";
 import { Leases } from "./src/data/leases.ts";
 import { leaseUseCases } from "./src/application/leases.ts";
 import { findTmux, fleetSocket, tmuxLeaseTerminal } from "./src/fleet/lease-terminal.ts";
@@ -82,6 +91,18 @@ if ("disabled" in observed) console.warn(`model observation off: ${observed.disa
 const observer = "disabled" in observed ? undefined : observed;
 const store = new Store(process.env.FLEET_CONTROL_DB ?? ":memory:");
 const commands = new Commands(store.db);
+// Swarm runs share the service database. The sweep only freezes lost coordinators and marks expired units
+// outcome_unknown; it never reassigns work.
+// Workers on other mesh hosts (agent@host) are checked against the incarnation that host's signed log announced.
+let ledgerStore: LedgerStore | undefined;
+const meshName = process.env.FLEET_CONTROL_MESH_NAME?.trim() || undefined;
+const swarm = swarmUseCases(new SwarmStore(store.db), undefined, meshName ? { selfHost: meshName, remoteIncarnation: (host, agent) => ledgerStore?.announcedIncarnation(host, agent) ?? null } : {});
+setInterval(() => {
+  // A failure of the sweep itself (for example the open-run query) is logged, never thrown out of the timer.
+  try {
+    for (const f of swarm.sweepOpen().failed) console.error(`swarm sweep ${f.runId}: ${f.error}`);
+  } catch (e) { console.error(`swarm sweep: ${e instanceof Error ? e.message : String(e)}`); }
+}, 15_000).unref();
 const unknown = commands.reconcileAfterRestart();
 if (unknown.length) console.warn(`delivery outcome unknown after restart: ${unknown.join(", ")}`);
 const options = await serveOptionsFromEnv();
@@ -182,6 +203,77 @@ const updates = admin && options.auth ? updatesSetup() : null;
 const watchdogService = admin ? new WatchdogService({ manager: managerOf(process.platform, process.env), home: homedir(), uid: process.getuid?.() ?? 0, bash: await findBash(), path: process.env.PATH ?? "/usr/bin:/bin", tmuxBin: findTmux() }) : null;
 const agentStore = agentSettings ? new Agents(store.db) : null;
 const leaseStore = input ? new Leases(store.db) : null;
+// Mesh (spec 5.1, 5.2): signed membership from the operator key, signed descriptors per host, pulled every few seconds.
+// Off unless FLEET_CONTROL_MESH_NAME, _KEY and _OPERATOR_KEY are set. Peers are read, never trusted: each document is checked.
+const meshSetup = () => {
+  let settings;
+  try { settings = meshSettingsFromEnv(process.env); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
+  if (!settings) return undefined;
+  let signer, peerToken, pins, ca: string | undefined;
+  try {
+    signer = loadOrCreateHostKey(settings.keyFile);
+    pins = parseAddressPins(settings.addressPins);
+    ca = settings.caFile ? readFileSync(settings.caFile, "utf8") : undefined;
+    peerToken = settings.peerTokenFile ? readPrivateFile(settings.peerTokenFile, "mesh peer token").trim() : null;
+    if (peerToken === "") throw new Error(`mesh peer token file ${settings.peerTokenFile} is empty`);
+  } catch (e) { console.error(`mesh: ${e instanceof Error ? e.message : String(e)}`); process.exit(1); }
+  const mesh = meshUseCases({
+    store: new MeshStore(store.db),
+    operatorKey: settings.operatorKey,
+    self: { name: settings.name, signer },
+    describe: () => ({ harnesses: settings.harnesses, models: settings.models, maxAgents: settings.maxAgents, runningAgents: (agentStore?.list() ?? []).filter((a) => keepsFleetRow(a.state)).length }),
+    fetchSnapshot: snapshotFetcher(peerToken, undefined, undefined, pins, ca),
+    seeds: settings.seeds,
+  });
+  const swarmRef = () => swarm;
+  const ledger = ledgerUseCases({
+    // Same database as the swarm store: a copied move is applied in the transaction that stores its entry.
+    store: (ledgerStore = new LedgerStore(store.db)),
+    membership: () => mesh.membership(),
+    operatorKey: settings.operatorKey,
+    self: { name: settings.name, signer },
+    fetchEntries: snapshotFetcher(peerToken, undefined, undefined, pins, ca),
+    onMovedAway: (runId, to, by, move) => { if (swarmRef().markMoved(runId, to, by, move)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
+    hostLive: (host) => mesh.status().hosts.some((h) => h.name === host && h.status === "live"),
+    onCopiedEvent: (host, seq, ev) => swarmRef().noteCopiedEvent(host, seq, ev),
+    liveHosts: () => mesh.status().hosts.filter((h) => h.status === "live" && h.capability).map((h) => ({ name: h.name, harnesses: h.capability!.harnesses, models: h.capability!.models })),
+    onCopiedWork: (host, seq, w) => { const r = swarmRef().applyRemoteWork(host, seq, w); if (r !== "not_here") console.log(`swarm: work from ${host}#${seq} on ${w.runId}/${w.unitId} ${w.action}: ${r}`); },
+  });
+  console.log(`mesh on as ${settings.name}, host key ${signer.publicKey}`);
+  let running = false;
+  const round = async () => {
+    // A slow peer can hold a round past the interval; skip instead of stacking rounds.
+    if (running) return;
+    running = true;
+    try { await roundBody(); } finally { running = false; }
+  };
+  const roundBody = async () => {
+    try { mesh.publishSelf(); } catch (e) { console.warn(`mesh publish: ${e instanceof Error ? e.message : String(e)}`); }
+    for (const p of await mesh.gossipOnce()) {
+      if (!p.ok) console.warn(`mesh pull ${p.host}: ${p.error}`);
+      for (const r of p.refused) if (r.kind !== "stale") console.warn(`mesh pull ${p.host}: refused ${r.what}: ${r.message}`);
+    }
+    // Swarm events go into this host's signed log once it is a member; then every member's log is copied.
+    // Before the first own entry, take back this host's chain from peers, so a lost database does not fork it.
+    const rec = await ledger.recoverOwnChain();
+    if (!rec.done) console.warn(`log recovery pending: ${rec.failed.join("; ")}`);
+    else if (rec.appended) console.log(`log recovery: ${rec.appended} own entries restored from peers`);
+    for (const p of ledger.retryPendingMoves().pending) console.error(`log: copied move still not applied: ${p}`);
+    if (ledger.writable() === null) {
+      try { ledger.mirrorSwarm((after, limit) => swarm.events(after, limit), 50, (runId) => swarm.snapshot(runId)); } catch (e) { console.warn(`log mirror: ${e instanceof Error ? e.message : String(e)}`); }
+    }
+    for (const p of await ledger.pullOnce()) {
+      if (!p.ok) console.warn(`log pull ${p.peer}: ${p.error}`);
+      for (const r of p.refused) console.warn(`log pull ${p.peer}: refused ${r.what}: ${r.message}`);
+    }
+  };
+  void round();
+  setInterval(() => void round(), settings.gossipSeconds * 1000).unref();
+  return { mesh, ledger };
+};
+const meshParts = meshSetup();
+const mesh = meshParts?.mesh;
+const ledger = meshParts?.ledger;
 // Move fleet: needs the updater (it restarts the service) and the settings file (it keeps the new fleet.conf).
 const move = admin && updates
   ? {
@@ -201,7 +293,7 @@ const deps = {
   store,
   observer,
   terminal: { fleetBin, confPath },
-  control: { commands, deliverer, requests: new Requests(store.db) },
+  control: { commands, deliverer, requests: new Requests(store.db), swarm, mesh, ledger },
   input,
   admin,
   // With fleet administration on, an operator also lists, rotates and revokes tokens from the page.

@@ -267,6 +267,9 @@ function matchRoute(seg: string[]): Target | null {
   if (seg.length === 1 && a === "requests") return http("/api/requests", ["GET"], { ...PAGE_QUERY, view: /^current$/ });
   if (seg.length === 3 && a === "requests" && ok(b) && c === "resolve") return http(`/api/requests/${b}/resolve`, ["POST"]);
   if (seg.length === 1 && a === "agents") return http("/api/agents", ["GET", "POST"]);
+  if (seg.length === 2 && a === "swarm" && b === "runs") return http("/api/swarm/runs", ["GET"]);
+  if (seg.length === 3 && a === "swarm" && b === "runs" && ok(c)) return http(`/api/swarm/runs/${c}`, ["GET"]);
+  if (seg.length === 4 && a === "swarm" && b === "runs" && ok(c) && seg[3] === "gate") return http(`/api/swarm/runs/${c}/gate`, ["POST"]);
   if (seg.length === 3 && a === "agents" && ok(b) && c === "stop") return http(`/api/agents/${b}/stop`, ["POST"]);
   if (seg.length === 2 && a === "fleet" && b === "conf") return http("/api/fleet/conf", ["GET", "PUT"]);
   if (seg.length === 2 && a === "fleet" && b === "sessions") return http("/api/fleet/sessions", ["GET"]);

@@ -1,4 +1,5 @@
 import { SQL } from "bun";
+import { readFileSync } from "node:fs";
 import { CentralAuth } from "./auth.ts";
 import type { Credential } from "./domain/identity.ts";
 import { CentralCommands } from "./data/commands.ts";
@@ -8,8 +9,28 @@ import { createCentralApp } from "./server.ts";
 import { loadTlsFiles, tlsFilesFromEnv } from "./tls-files.ts";
 import { createHostSocketServer, type HostSocketData } from "./host-socket-server.ts";
 import type { Server } from "bun";
+import { MeshReplicaStore } from "./data/mesh-replica.ts";
+import { meshReplica, type MeshReplica } from "./application/mesh-replica.ts";
+import { parseAddressPins, snapshotFetcher } from "../data/mesh-fetch.ts";
+import { isKey } from "../domain/mesh.ts";
 
-type Config = { databaseUrl: string; credentialsFile: string; hostname: "127.0.0.1"; port: number; tls?: { certFile: string; keyFile: string } };
+type MeshConfig = { operatorKey: string; seeds: string[]; peerTokenFile: string; seconds: number; pins: Map<string, string>; caFile?: string };
+type Config = { databaseUrl: string; credentialsFile: string; hostname: "127.0.0.1"; port: number; tls?: { certFile: string; keyFile: string }; mesh?: MeshConfig };
+
+// Central keeps a replica of the mesh logs only when all of these are set (spec 5.5); otherwise nothing changes.
+export function centralMeshConfig(env: Record<string, string | undefined>): MeshConfig | undefined {
+  const key = env.CENTRAL_MESH_OPERATOR_KEY, seeds = env.CENTRAL_MESH_SEEDS, tokenFile = env.CENTRAL_MESH_PEER_TOKEN_FILE;
+  if (key === undefined && seeds === undefined && tokenFile === undefined) return undefined;
+  if (!key || !isKey(key) || !seeds?.trim() || !tokenFile?.trim()) throw new Error("central mesh replica needs CENTRAL_MESH_OPERATOR_KEY, CENTRAL_MESH_SEEDS and CENTRAL_MESH_PEER_TOKEN_FILE together");
+  const urls = seeds.split(",").map((u) => u.trim()).filter(Boolean).map((u) => {
+    const url = new URL(u);
+    if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("central mesh seeds must be http(s) URLs");
+    return `${url.origin}/`;
+  });
+  const secondsText = env.CENTRAL_MESH_SYNC_SECONDS ?? "15";
+  if (!/^\d+$/.test(secondsText) || Number(secondsText) < 5 || Number(secondsText) > 600) throw new Error("invalid central mesh sync seconds");
+  return { operatorKey: key, seeds: urls, peerTokenFile: tokenFile, seconds: Number(secondsText), pins: parseAddressPins(env.CENTRAL_MESH_ADDRESSES), caFile: env.CENTRAL_MESH_CA?.trim() || undefined };
+}
 
 export function centralConfig(env: Record<string, string | undefined>): Config {
   const databaseUrl = env.CENTRAL_DATABASE_URL;
@@ -20,7 +41,8 @@ export function centralConfig(env: Record<string, string | undefined>): Config {
   if (!/^\d+$/.test(portText) || Number(portText) < 1 || Number(portText) > 65535) throw new Error("invalid central port");
   // TLS is optional and still loopback-only; it lets host agents use wss:// without a proxy.
   const tls = tlsFilesFromEnv(env.CENTRAL_TLS_CERT_FILE, env.CENTRAL_TLS_KEY_FILE, "central");
-  return { databaseUrl, credentialsFile, hostname: "127.0.0.1", port: Number(portText), ...(tls ? { tls } : {}) };
+  const mesh = centralMeshConfig(env);
+  return { databaseUrl, credentialsFile, hostname: "127.0.0.1", port: Number(portText), ...(tls ? { tls } : {}), ...(mesh ? { mesh } : {}) };
 }
 
 function parseCredentials(text: string): Credential[] {
@@ -69,11 +91,34 @@ export async function startCentral(env: Record<string, string | undefined> = pro
     await commands.initialize();
     await requests.initialize();
     await identityRegistry.initialize();
+    let replica: MeshReplica | undefined;
+    let syncTimer: ReturnType<typeof setInterval> | undefined;
+    if (config.mesh) {
+      const store = new MeshReplicaStore(db);
+      await store.initialize();
+      const token = (await deps.readCredentials(config.mesh.peerTokenFile)).trim();
+      if (!token) throw new Error("central mesh peer token file is empty");
+      replica = meshReplica({ store, operatorKey: config.mesh.operatorKey, seeds: config.mesh.seeds, fetchJson: snapshotFetcher(token, undefined, undefined, config.mesh.pins, config.mesh.caFile ? readFileSync(config.mesh.caFile, "utf8") : undefined) });
+      const r = replica;
+      let busy = false;
+      const round = async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          const out = await r.syncOnce();
+          for (const e of out.errors) console.warn(`mesh replica: ${e}`);
+          for (const h of out.hosts) if (h.refused || h.error) console.warn(`mesh replica ${h.host}: ${h.refused ?? h.error}`);
+        } catch (e) { console.error(`mesh replica round failed: ${e instanceof Error ? e.message : String(e)}`); }
+        finally { busy = false; }
+      };
+      void round();
+      syncTimer = setInterval(round, config.mesh.seconds * 1000);
+    }
     for (const { principal } of credentials) {
       if (principal.role === "supervisor" && !await identityRegistry.matches(principal)) throw new Error("supervisor identity is not active");
     }
     const hostSocket = createHostSocketServer({ auth, onInventory: () => {} });
-    const app = createCentralApp({ auth, commands, requests, identities: identityRegistry, listHosts: hostSocket.listHosts });
+    const app = createCentralApp({ auth, commands, requests, identities: identityRegistry, listHosts: hostSocket.listHosts, ...(replica ? { meshReplica: replica } : {}) });
     const pending = new Set<Promise<Response>>();
     const server = deps.serve({
       hostname: config.hostname,
@@ -96,6 +141,7 @@ export async function startCentral(env: Record<string, string | undefined> = pro
     return { server, stop() {
       return stopping ??= (async () => {
         let timer: ReturnType<typeof setTimeout> | undefined;
+        clearInterval(syncTimer);
         const deadline = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), shutdownGraceMs); });
         try {
           const graceful = Promise.allSettled([server.stop(false), ...pending]);

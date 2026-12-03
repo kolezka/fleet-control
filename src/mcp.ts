@@ -8,6 +8,10 @@ import { commandUseCases, EVENT_PAGE, MAX_EVENT_PAGE, MAX_PAGE, PAGE } from "./a
 import { requestUseCases } from "./application/requests.ts";
 import { RequestError } from "./domain/requests.ts";
 import { RoleError, type Caller } from "./domain/roles.ts";
+import type { SwarmUseCases } from "./application/swarm.ts";
+import { registerMeshWorkTools, registerSwarmTools } from "./swarm-mcp.ts";
+import type { MeshUseCases } from "./application/mesh.ts";
+import type { LedgerUseCases } from "./application/ledger.ts";
 
 const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
 const failure = (e: unknown) => ({
@@ -28,7 +32,7 @@ const pageInput = {
 const attempt = async (f: () => unknown) => { try { return json(await f()); } catch (e) { return failure(e); } };
 
 // What the tools and the web API act on. The stores and the deliverer are built by the entry point.
-export type ControlDeps = Parameters<typeof commandUseCases>[0] & { requests?: Parameters<typeof requestUseCases>[0] };
+export type ControlDeps = Parameters<typeof commandUseCases>[0] & { requests?: Parameters<typeof requestUseCases>[0]; swarm?: SwarmUseCases; mesh?: MeshUseCases; ledger?: LedgerUseCases };
 
 // With auth, `principal` is the authenticated caller and replaces any self-declared actor.
 export function buildMcpServer(deps: ControlDeps, principal?: Caller) {
@@ -104,6 +108,17 @@ export function buildMcpServer(deps: ControlDeps, principal?: Caller) {
   });
 
   if (deps.requests) registerRequestTools(server, requestUseCases(deps.requests, principal));
+  if (deps.swarm) registerSwarmTools(server, deps.swarm, principal);
+  const mesh = deps.mesh;
+  if (mesh) {
+    server.registerTool("mesh_status", {
+      description: "Mesh members from the operator-signed membership, each live (fresh signed descriptor) or unknown (missing or lapsed). Unknown is never free capacity.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true },
+    }, async () => attempt(() => mesh.status()));
+  }
+  const ledger = deps.ledger;
+  if (ledger && deps.swarm) registerMeshWorkTools(server, ledger, deps.swarm, principal);
   return server;
 }
 
