@@ -1,4 +1,4 @@
-Status: proposal, not approved. Written 2026-11-30 at the owner's request ("create the whole plan for Fleet Control to become a Decentralized Multi-Agent Swarm / Peer-to-Peer Agent Mesh / Distributed Agentic Computing"). Nothing here is implemented. Every phase needs its own owner approval before code, and every remote host action needs its own authorization (AGENTS.md).
+Design record, originally proposed on 2026-11-30. The owner selected approach B (decisions in sections 7.1 and 7.2). The phases 1-6 implementation merged in [PR #227](https://github.com/kolezka/fleet-control/pull/227). This document preserves the design, including proposals that differ from the code. See [implementation status](../../implementation-status.md) for deviations, test evidence and deployment limits.
 
 ## 1. Intent
 

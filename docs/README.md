@@ -4,6 +4,8 @@ Fleet Control is a terminal-first interface for supervising remote agent work. T
 
 This directory records the design discussion and decisions as of 2026-11-09. It is not a claim that the runtime is implemented or deployed.
 
+For shared work across hosts, start with the [agent mesh guide](agent-mesh.md). It covers assignment, operator decisions and what to check when a remote worker reports a result.
+
 ## Read in this order
 
 For a new coding session, read [HANDOFF.md](HANDOFF.md) first, then the [preserved design](design/terminal-deck.html). The original [metaprompt](NEXT_SESSION_PROMPT.md) is kept as history; its implementation status is out of date.

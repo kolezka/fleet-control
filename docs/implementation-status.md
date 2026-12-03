@@ -2,7 +2,9 @@
 
 Recorded 2026-11-09. This is a source-scoped status report for the local Fleet Control prototype, not an inventory of unrelated services on the machine.
 
-## Agent mesh phases 1-6 (2026-12-01, worktree branch `dsh-34ce09a5-ec65`, not merged, not released)
+## Agent mesh phases 1-6
+
+[PR #227](https://github.com/kolezka/fleet-control/pull/227) merged into `main` at `eded224`. See the [agent mesh guide](agent-mesh.md) for the operator workflow. The checks below distinguish local fixtures, scratch hosts and installed services; the merge itself does not establish deployment.
 
 Spec: [agent mesh design](superpowers/specs/2026-11-30-agent-mesh-design.md). Each phase has offline tests and string mutations in `scripts/mutate-swarm.ts` (222 mutations killed, sources restored byte for byte). The reviews were done by fresh Claude agents reading source. They are not cross-family reviews, because Codex was not logged in.
 

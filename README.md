@@ -8,6 +8,12 @@ Fleet Control is a self-hosted web console for people running coding agents in t
 
 *Design preview with synthetic data. To explore the layout without installing anything, open the [standalone HTML preview](docs/design/terminal-deck.html) from a local checkout.*
 
+## Share a task across workstations
+
+The optional [agent mesh](docs/agent-mesh.md) lets workers on different hosts contribute to one run. For example, a coordinator can assign a test unit to a worker on another workstation. The worker submits its branch and commit; submission is separate from verification and operator approval. If the owning host disappears, Fleet Control does not automatically retry the work or elect a replacement.
+
+The two-host demo below shows the console. It is not a mesh enrollment or failover test.
+
 ## Quick start: two local hosts
 
 Try the multi-host console on one machine before connecting a workstation. The demo starts two local services, each with its own private tmux socket, shell fixture and SQLite database. It does not start a model or require an API key or PostgreSQL.
