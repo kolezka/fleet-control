@@ -12,8 +12,9 @@ import type { SupervisorIdentityRegistry } from "./data/identity-registry.ts";
 
 const MAX_BODY = 32 * 1024;
 type Env = { Variables: { principal: Principal } };
+import type { MeshReplica } from "./application/mesh-replica.ts";
 
-export function createCentralApp(deps: { auth: CentralAuth; commands: CentralCommandStore; identities: SupervisorIdentityLookup & Partial<Pick<SupervisorIdentityRegistry, "lockActive">>; requests?: CentralRequests; allowedOrigins?: readonly string[]; listHosts?: () => { hostId: string; sessions: string[] | null }[] }) {
+export function createCentralApp(deps: { auth: CentralAuth; commands: CentralCommandStore; identities: SupervisorIdentityLookup & Partial<Pick<SupervisorIdentityRegistry, "lockActive">>; requests?: CentralRequests; allowedOrigins?: readonly string[]; listHosts?: () => { hostId: string; sessions: string[] | null }[]; meshReplica?: MeshReplica }) {
   const app = new Hono<Env>();
   app.use("*", async (c, next) => {
     const principal = deps.auth.authenticate(c.req.raw);
@@ -35,6 +36,15 @@ export function createCentralApp(deps: { auth: CentralAuth; commands: CentralCom
   app.use("/api/*", async (c, next) => {
     if (!authorize(c.get("principal"), "operator")) return c.json({ error: "forbidden" }, 403);
     await next();
+  });
+  // Central's verified copy of the mesh logs (spec 5.5). Read-only; 503 when not configured.
+  app.get("/api/mesh/inbox", async (c) => deps.meshReplica ? c.json({ inbox: await deps.meshReplica.inbox() }, 200, { "Cache-Control": "no-store" }) : c.json({ error: "mesh replica not configured" }, 503));
+  app.get("/api/mesh/heads", async (c) => deps.meshReplica ? c.json({ heads: await deps.meshReplica.heads() }, 200, { "Cache-Control": "no-store" }) : c.json({ error: "mesh replica not configured" }, 503));
+  app.get("/api/mesh/entries", async (c) => {
+    if (!deps.meshReplica) return c.json({ error: "mesh replica not configured" }, 503);
+    const host = c.req.query("host") ?? "", after = Number(c.req.query("after") ?? "0"), limit = Number(c.req.query("limit") ?? "200");
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(host) || !Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1) return c.json({ error: "host, after and limit are required" }, 400);
+    return c.json({ entries: await deps.meshReplica.entries(host, after, limit) }, 200, { "Cache-Control": "no-store" });
   });
   app.get("/api/hosts", (c) => c.json({ hosts: deps.listHosts?.() ?? [] }, 200, { "Cache-Control": "no-store" }));
   app.post("/api/commands", async (c) => {

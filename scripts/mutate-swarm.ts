@@ -6,6 +6,47 @@ type Target = { file: string; test: string; mutations: Array<[string, string, st
 
 const targets: Target[] = [
   {
+    // Needs CENTRAL_TEST_DATABASE_URL; without it the test skips and every mutation here shows as SURVIVED.
+    file: "src/central/application/mesh-replica.ts",
+    test: "src/central/mesh-replica-pg.test.ts",
+    mutations: [
+      ["replica skips member key", "checkLink(head, held, entry, hash, signed.signer, key)", "checkLink(head, held, entry, hash, signed.signer, signed.signer)"],
+      ["replica takes any membership signer", "next = acceptMembership(current, verifySigned(doc), operatorKey);", "next = acceptMembership(current, verifySigned(doc), (verifySigned(doc) as { signer: string }).signer);"],
+      ["replica ignores seeds", "const sources = known ? known.hosts.map((h) => h.url) : deps.seeds;", "const sources = known ? known.hosts.map((h) => h.url) : [];"],
+    ],
+  },
+  {
+    file: "src/central/data/mesh-replica.ts",
+    test: "src/central/mesh-replica-pg.test.ts",
+    mutations: [
+      ["replica put without lock", "await tx`SELECT pg_advisory_xact_lock(hashtext(${`central-mesh:${host}`}))`;", ""],
+      ["replica membership downgrade", "WHERE central_mesh_membership.version < excluded.version", ""],
+    ],
+  },
+  {
+    file: "src/central/application/mesh-replica.ts",
+    test: "src/central/mesh-replica-routes-offline.test.ts",
+    mutations: [
+      ["replica inbox keeps moved copies", "if (it.moved) continue;", ""],
+      ["replica inbox shows all states", ".filter((i) => GATE_STATES.has(i.state))", ""],
+      ["replica inbox keeps older copy", "if (!prev || it.at > prev.at) byRun.set", "if (!prev) byRun.set"],
+    ],
+  },
+  {
+    file: "src/central/server.ts",
+    test: "src/central/mesh-replica-routes-offline.test.ts",
+    mutations: [
+      ["replica entries unchecked", "if (!/^[A-Za-z0-9._-]{1,64}$/.test(host) || !Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1) return", "if (false) return"],
+    ],
+  },
+  {
+    file: "src/central/main.ts",
+    test: "src/central/mesh-replica-routes-offline.test.ts",
+    mutations: [
+      ["replica config partial", "if (!key || !isKey(key) || !seeds?.trim() || !tokenFile?.trim()) throw", "if (!key || !seeds?.trim()) throw"],
+    ],
+  },
+  {
     file: "src/application/swarm.ts",
     test: "src/mesh-work-offline.test.ts",
     mutations: [
