@@ -37,8 +37,9 @@ const mesh = meshUseCases({
   seeds: settings.seeds,
 });
 const swarmRef = () => swarm;
+const ledgerStore = new LedgerStore(store.db);
 const ledger = ledgerUseCases({
-  store: new LedgerStore(store.db),
+  store: ledgerStore,
   membership: () => mesh.membership(),
   operatorKey: settings.operatorKey,
   self: { name: settings.name, signer },
@@ -46,8 +47,10 @@ const ledger = ledgerUseCases({
   onMovedAway: (runId, to, by, move) => { if (swarmRef().markMoved(runId, to, by, move)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
   hostLive: (host) => mesh.status().hosts.some((h) => h.name === host && h.status === "live"),
   onCopiedEvent: (host, seq, ev) => swarmRef().noteCopiedEvent(host, seq, ev),
+  liveHosts: () => mesh.status().hosts.filter((h) => h.status === "live" && h.capability).map((h) => ({ name: h.name, harnesses: h.capability!.harnesses, models: h.capability!.models })),
+  onCopiedWork: (host, seq, w) => { const r = swarmRef().applyRemoteWork(host, seq, w); if (r !== "not_here") console.log(`swarm: work from ${host}#${seq} on ${w.runId}/${w.unitId} ${w.action}: ${r}`); },
 });
-const swarm = swarmUseCases(new SwarmStore(store.db));
+const swarm = swarmUseCases(new SwarmStore(store.db), undefined, { selfHost: settings.name, remoteIncarnation: (host, agent) => ledgerStore.announcedIncarnation(host, agent) });
 const fleet = { screen: async () => "", status: async () => ({ sessions: [] }) } as never;
 const server = serve({ fleet, store, control: { commands, deliverer: new Deliverer(commands, async () => ({ exitCode: 1, stdout: "", stderr: "no fleet on a mesh node" })), mesh, ledger, swarm } }, Number(portArg), {
   hostname, auth: new Auth(parseTokens(readFileSync(tokensFile, "utf8"))), hostName: settings.name,

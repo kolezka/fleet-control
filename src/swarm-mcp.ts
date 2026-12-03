@@ -3,13 +3,15 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SwarmCaller, SwarmUseCases } from "./application/swarm.ts";
+import type { LedgerUseCases } from "./application/ledger.ts";
 import { DEFAULT_RUN_LIMITS, RUN_MOVE_NAMES, SwarmError } from "./domain/swarm.ts";
 import { RoleError, requirePermission, type Caller } from "./domain/roles.ts";
+import { MeshError } from "./domain/mesh.ts";
 
 const json = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] });
 const failure = (e: unknown) => ({
   isError: true,
-  content: [{ type: "text" as const, text: e instanceof SwarmError || e instanceof RoleError ? `${e.kind}: ${e.message}` : `internal error: ${(e as Error).message}` }],
+  content: [{ type: "text" as const, text: e instanceof SwarmError || e instanceof RoleError || e instanceof MeshError ? `${e.kind}: ${e.message}` : `internal error: ${(e as Error).message}` }],
 });
 const attempt = async (f: () => unknown) => { try { return json(await f()); } catch (e) { return failure(e); } };
 
@@ -87,7 +89,7 @@ export function registerSwarmTools(server: McpServer, swarm: SwarmUseCases, prin
     description: "Coordinator: propose work units. Owned paths must not overlap; dependencies must not form a cycle. The run then waits for the operator to approve or reject the decomposition.",
     inputSchema: {
       runId: id, ...credential, epoch,
-      units: z.array(z.object({ id, title: z.string().min(1).max(200), ownedPaths: z.array(z.string().min(1).max(300)).min(1).max(50), dependsOn: z.array(id).max(20).default([]), verify: z.string().min(1).max(1000) })).min(1).max(20),
+      units: z.array(z.object({ id, title: z.string().min(1).max(200), ownedPaths: z.array(z.string().min(1).max(300)).min(1).max(50), dependsOn: z.array(id).max(20).default([]), verify: z.string().min(1).max(1000), needs: z.array(z.string().min(1).max(64)).max(8).optional().describe("Harness or model names a host must offer to take the unit (matching only)") })).min(1).max(20),
     },
   }, async (a) => attempt(() => swarm.proposeDecomposition(agent("coordinator", a), a.runId, a.epoch, a.units)));
 
@@ -95,7 +97,7 @@ export function registerSwarmTools(server: McpServer, swarm: SwarmUseCases, prin
     description: "Coordinator: after a failed review or a rejected result (run integrating, every unit integrated or dropped), propose fix units. Unit ids must be new in the run. The run waits for the operator's plan gate again; fix plans count against the run's fix-round limit.",
     inputSchema: {
       runId: id, ...credential, epoch,
-      units: z.array(z.object({ id, title: z.string().min(1).max(200), ownedPaths: z.array(z.string().min(1).max(300)).min(1).max(50), dependsOn: z.array(id).max(20).default([]), verify: z.string().min(1).max(1000) })).min(1).max(20),
+      units: z.array(z.object({ id, title: z.string().min(1).max(200), ownedPaths: z.array(z.string().min(1).max(300)).min(1).max(50), dependsOn: z.array(id).max(20).default([]), verify: z.string().min(1).max(1000), needs: z.array(z.string().min(1).max(64)).max(8).optional().describe("Harness or model names a host must offer to take the unit (matching only)") })).min(1).max(20),
     },
   }, async (a) => attempt(() => swarm.proposeFix(agent("coordinator", a), a.runId, a.epoch, a.units)));
 
@@ -110,8 +112,8 @@ export function registerSwarmTools(server: McpServer, swarm: SwarmUseCases, prin
   }, async (a) => attempt(() => swarm.move(agent(a.role, a), a.runId, a.move, a.epoch ?? null, a.note)));
 
   server.registerTool("swarm_unit_assign", {
-    description: "Coordinator (within budget) or operator (any time, including past the budget): lease a ready unit to an agent incarnation. A unit in outcome_unknown is only reassigned here, never automatically. Raises the unit epoch.",
-    inputSchema: { runId: id, unitId: id, ...optionalCredential, epoch: epoch.optional(), toAgent: id, toIncarnation: z.string().uuid(), seconds },
+    description: "Coordinator (within budget) or operator (any time, including past the budget): lease a ready unit to an agent incarnation. A worker on another mesh host is named agent@host with the incarnation that host's log announced (see mesh_offers and that host's swarm_incarnation_start). A unit in outcome_unknown is only reassigned here, never automatically. Raises the unit epoch.",
+    inputSchema: { runId: id, unitId: id, ...optionalCredential, epoch: epoch.optional(), toAgent: z.string().regex(/^[A-Za-z0-9._-]{1,64}(@[A-Za-z0-9._-]{1,64})?$/), toIncarnation: z.string().uuid(), seconds },
   }, async (a) => attempt(() => swarm.assign(coordOrOperator(a), a.runId, a.unitId, a.epoch ?? null, { agent: a.toAgent, incarnation: a.toIncarnation, seconds: a.seconds })));
 
   server.registerTool("swarm_unit_start", {
@@ -174,4 +176,35 @@ export function registerSwarmTools(server: McpServer, swarm: SwarmUseCases, prin
     const events = swarm.events(a.afterSeq, a.limit, a.runId);
     return { events, ...(events.length === a.limit ? { nextAfterSeq: events.at(-1)!.seq } : {}) };
   }));
+}
+
+// Mesh work (spec 5.3): offers read from the signed logs, advisory bids, and workers on this host acting on
+// units of runs held by another host. The worker's incarnation token is checked here; this host signs the
+// request into its own log and the holding host applies it under the usual fencing when it copies the entry.
+export function registerMeshWorkTools(server: McpServer, ledger: LedgerUseCases, swarm: SwarmUseCases, principal?: Caller) {
+  const worker = (c: { agent: string; incarnation: string; token: string }) => {
+    requirePermission(principal, "write");
+    return swarm.requireAgent({ kind: "agent", role: "worker", credential: c, via: principal?.name });
+  };
+  server.registerTool("mesh_offers", {
+    description: "Ready units of open runs across the mesh, from the signed logs held here: which host holds each run, which live hosts fit each unit's needs, and unexpired bids. Advisory; the coordinator (within budget) or the operator assigns.",
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  }, async () => attempt(() => ledger.offers()));
+
+  server.registerTool("mesh_bid", {
+    description: "Worker on this host: an advisory bid for an offered unit of any run in the mesh (estimate, model, why). Logged in this host's signed log. Never assigns.",
+    inputSchema: { ...credential, runId: id, unitId: id, model: z.string().min(1).max(64), estimateMinutes: z.number().int().min(1).max(10080), note: z.string().max(1000).default(""), minutes: z.number().int().min(1).max(1440).default(60).describe("How long the bid stands") },
+  }, async (a) => attempt(() => ledger.logBid(worker(a), a.incarnation, { runId: a.runId, unitId: a.unitId, model: a.model, estimateMinutes: a.estimateMinutes, note: a.note, expiresAt: new Date(Date.now() + a.minutes * 60_000).toISOString() })));
+
+  server.registerTool("mesh_assigned", {
+    description: "Worker on this host: units of runs held by other hosts that are leased to you (agent@this-host), with epoch and lease end, as last copied from the holding host's log.",
+    inputSchema: { ...credential },
+    annotations: { readOnlyHint: true },
+  }, async (a) => attempt(() => ({ units: ledger.assignedHere(worker(a)) })));
+
+  server.registerTool("mesh_work", {
+    description: "Worker on this host: start, heartbeat or submit a unit of a run another host holds. Logged in this host's signed log; the holding host applies it when it copies the entry (seconds to a gossip round later). Check the result with mesh_assigned or the holding host's swarm_run_inspect; a refusal is an event there.",
+    inputSchema: { ...credential, runId: id, unitId: id, epoch, action: z.enum(["start", "heartbeat", "submit"]), seconds, branch: z.string().min(1).max(200).optional(), commit: sha.optional(), evidence: z.string().max(4000).optional() },
+  }, async (a) => attempt(() => ledger.relayWork(worker(a), a.incarnation, { runId: a.runId, unitId: a.unitId, epoch: a.epoch, action: a.action, ...(a.seconds ? { seconds: a.seconds } : {}), ...(a.branch ? { branch: a.branch } : {}), ...(a.commit ? { commit: a.commit } : {}), ...(a.evidence ? { evidence: a.evidence } : {}) })));
 }

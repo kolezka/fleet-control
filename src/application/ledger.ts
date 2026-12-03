@@ -2,8 +2,8 @@
 // copies of every member's chain from every peer, from where its copy ends. Each copied entry is checked:
 // signature, member key, and link to the previous entry. Swarm events are mirrored into the own chain, and
 // operator-signed gate decisions are applied to a run held here and logged, so their proof travels with the log.
-import { acceptGate, acceptRehome, checkLink, GENESIS, MAX_DATA_BYTES, parseEntry, parseRehome, type GateDecision, type Head, type LogEntry, type RehomeDecision } from "../domain/ledger.ts";
-import { isDivergentKind, type MoveMark, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
+import { acceptGate, acceptRehome, checkLink, GENESIS, MAX_DATA_BYTES, parseBid, parseEntry, parseRehome, parseWork, type Bid, type GateDecision, type Head, type LogEntry, type RehomeDecision, type WorkRelay } from "../domain/ledger.ts";
+import { fitsNeeds, isDivergentKind, type MoveMark, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
 import { canonicalJson, keyForEntry, MeshError, type Membership, type Signed } from "../domain/mesh.ts";
 import { createHash } from "node:crypto";
 import { verifySigned, type Signer } from "../data/host-key.ts";
@@ -50,6 +50,11 @@ export function ledgerUseCases(deps: {
   // Whether a member host's capability descriptor is live now. A run is not moved off a host that is.
   // This is this host's view: a host that is up but cut off from here looks lost (see docs, partitions).
   hostLive: (host: string) => boolean;
+  // Called for each copied swarm.work entry (a worker on that host relaying work on a run). The host holding
+  // the run applies it; others ignore it. Same transaction as the entry; a throw is logged, the entry stays.
+  onCopiedWork?: (host: string, seq: number, work: WorkRelay) => void;
+  // Live member hosts and what they offer, for matching units to hosts in the offers view.
+  liveHosts?: () => { name: string; harnesses: string[]; models: string[] }[];
 }) {
   const { store, self } = deps;
   // Hash of the last snapshot logged per run and unit in this process, so unchanged state is not logged again.
@@ -109,8 +114,29 @@ export function ledgerUseCases(deps: {
       throw new MeshError("fork", `peer offered ${self.name}#${entry.seq}, which differs from what this host wrote`);
     }
     return store.put({ ...signed, body: entry }, hash, (head, held) => checkLink(head, held, entry, hash, signed.signer, keyForEntry(deps.membership(), entry.host, entry.seq)),
-      entry.type === "swarm.rehome" ? () => applyOrKeep(entry) : entry.type === "swarm.event" && deps.onCopiedEvent ? () => copiedEvent(entry) : undefined);
+      entry.type === "swarm.rehome" ? () => applyOrKeep(entry) : entry.type === "swarm.event" && deps.onCopiedEvent ? () => copiedEvent(entry) : entry.type === "swarm.work" && deps.onCopiedWork ? () => copiedWork(entry) : undefined);
   };
+
+  const copiedWork = (entry: LogEntry) => {
+    try { deps.onCopiedWork?.(entry.host, entry.seq, parseWork(entry.data)); }
+    catch (e) { console.warn(`ledger: work in ${entry.host}#${entry.seq} not applied: ${e instanceof Error ? e.message : String(e)}`); }
+  };
+
+  // Where each open run lives now, from every host's latest run snapshot held here: the copy that is not
+  // marked moved away. When two hosts each hold an unmoved copy (a move not copied here yet), the later move wins.
+  const liveRuns = (): Map<string, { host: string; run: SwarmRun }> => {
+    const out = new Map<string, { host: string; run: SwarmRun }>();
+    for (const r of store.latest("swarm.run")) {
+      const run = (r.data as { run?: SwarmRun }).run;
+      if (!run || run.movedTo || run.state === "approved" || run.state === "stopped") continue;
+      const held = out.get(run.id);
+      const newer = !held || (run.move?.issuedAt ?? "") > (held.run.move?.issuedAt ?? "");
+      if (newer) out.set(run.id, { host: r.host, run });
+    }
+    return out;
+  };
+  const unitsOf = (host: string, runId: string): WorkUnit[] =>
+    store.latest("swarm.unit").filter((r) => r.host === host && (r.data as { unit?: WorkUnit }).unit?.runId === runId).map((r) => (r.data as { unit: WorkUnit }).unit);
 
   const copiedEvent = (entry: LogEntry) => {
     try { deps.onCopiedEvent?.(entry.host, entry.seq, entry.data as { runId?: string }); }
@@ -181,7 +207,7 @@ export function ledgerUseCases(deps: {
     return out;
   };
 
-  return {
+  const api = {
     append,
     receive,
 
@@ -331,6 +357,56 @@ export function ledgerUseCases(deps: {
     },
     logRehome: (signed: Signed<unknown>, outcome: string) => append("swarm.rehome", { decision: signed, outcome }),
 
+    // Mesh-wide offers (spec 5.3), read from the signed logs held here: every open run's ready units on the
+    // host that holds the run, the live hosts whose capabilities fit each unit's needs, and unexpired bids.
+    // Advisory: the coordinator (within budget) or the operator still assigns.
+    offers(): { runs: { runId: string; host: string; state: string; coordinator: string; units: { id: string; title: string; needs: string[]; fits: string[]; bids: (Bid & { host: string })[] }[] }[] } {
+      const at = now().getTime();
+      const bids = store.latest("swarm.bid").map((r) => ({ ...(r.data as Bid), host: r.host })).filter((b) => Date.parse(b.expiresAt) > at);
+      const hosts = deps.liveHosts?.() ?? [];
+      const runs = [...liveRuns().values()].filter((x) => x.run.state === "running").map(({ host, run }) => {
+        const units = unitsOf(host, run.id);
+        const done = new Set(units.filter((u) => u.state === "verified" || u.state === "integrated").map((u) => u.id));
+        const ready = units.filter((u) => (u.state === "offered" || u.state === "outcome_unknown") && u.dependsOn.every((d) => done.has(d)));
+        return {
+          runId: run.id, host, state: run.state, coordinator: run.coordinatorAgent,
+          units: ready.map((u) => ({ id: u.id, title: u.title, needs: u.needs ?? [], fits: hosts.filter((h) => fitsNeeds(u.needs, h)).map((h) => h.name), bids: bids.filter((b) => b.runId === run.id && b.unitId === u.id) })),
+        };
+      });
+      return { runs };
+    },
+
+    // Units of runs on other hosts leased to agent@this-host, from the holding hosts' logs: how a remote
+    // worker learns its assignment, epoch and lease end.
+    assignedHere(agent: string): { runId: string; host: string; unit: WorkUnit }[] {
+      const me = `${agent}@${self.name}`;
+      return [...liveRuns().values()].filter((x) => x.host !== self.name).flatMap(({ host, run }) =>
+        unitsOf(host, run.id).filter((u) => u.lease?.holder === me).map((unit) => ({ runId: run.id, host, unit })));
+    },
+
+    // A worker on this host acting on a unit of a run another host holds. Its incarnation token was checked by
+    // the caller; this host signs the request into its log, and the holding host applies it when it copies it.
+    relayWork(agent: string, incarnation: string, w: Omit<WorkRelay, "agent" | "incarnation">): { holder: string; seq: number } {
+      const work = parseWork({ ...w, agent, incarnation });
+      const held = liveRuns().get(work.runId);
+      if (!held) throw new MeshError("invalid", `no open run ${work.runId} in the logs held here`);
+      if (held.host === self.name) throw new MeshError("invalid", `run ${work.runId} is held on this host; use the local swarm tools`);
+      const doc = append("swarm.work", work);
+      return { holder: held.host, seq: doc.body.seq };
+    },
+
+    // An advisory bid by an agent of this host (incarnation token checked by the caller), logged in this host's
+    // chain. Only on a unit the offers view shows as ready.
+    logBid(agent: string, incarnation: string, b: Omit<Bid, "agent" | "incarnation">): Bid {
+      const bid = parseBid({ ...b, agent, incarnation });
+      const life = Date.parse(bid.expiresAt) - now().getTime();
+      if (life <= 0 || life > 24 * 3600_000) throw new MeshError("invalid", "a bid expires within 24 hours");
+      const run = api.offers().runs.find((r) => r.runId === bid.runId);
+      if (!run?.units.some((u) => u.id === bid.unitId)) throw new MeshError("invalid", `unit ${bid.unitId} of run ${bid.runId} is not offered`);
+      append("swarm.bid", bid);
+      return bid;
+    },
+
     // One replication round: from each other member, every other host's chain (members and retired hosts)
     // after our copy, a page at a time. Peers are asked one after another, so a later peer sees what an
     // earlier one already gave. One host's failure does not skip the rest.
@@ -354,6 +430,7 @@ export function ledgerUseCases(deps: {
       return results;
     },
   };
+  return api;
 }
 
 export type LedgerUseCases = ReturnType<typeof ledgerUseCases>;

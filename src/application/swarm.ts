@@ -36,7 +36,9 @@ import {
   proposeFixUnits,
   verifyUnit,
   isDivergentKind,
+  remoteWorker,
 } from "../domain/swarm.ts";
+import type { WorkRelay } from "../domain/ledger.ts";
 
 export type AgentCredential = { agent: string; incarnation: string; token: string };
 // `via` is the authenticated principal that carried an agent's call; it is logged next to the agent name.
@@ -50,7 +52,15 @@ export type RunView = { run: SwarmRun; units: WorkUnit[]; ready: string[] };
 
 const AGENT_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 
-export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Date()) {
+export type SwarmOptions = {
+  // The incarnation another mesh host's signed log last announced for one of its agents. Without it, remote
+  // workers (agent@host) cannot be assigned.
+  remoteIncarnation?: (host: string, agent: string) => string | null;
+  // This host's mesh name; a relay naming it is refused (local workers use the local tools).
+  selfHost?: string;
+};
+
+export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Date(), opts: SwarmOptions = {}) {
   const actorOf = (caller: SwarmCaller): Actor => {
     if (caller.kind === "operator") return { role: "operator", name: caller.name, incarnation: "operator" };
     const c = caller.credential;
@@ -60,6 +70,14 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
   const who = (caller: SwarmCaller, actor: Actor) => (caller.kind === "agent" && caller.via && caller.via !== actor.name ? `${actor.name} via ${caller.via}` : actor.name);
   // The target of an assignment or transfer must be the agent's live incarnation.
   const requireLive = (to: { agent: string; incarnation: string }) => {
+    const remote = remoteWorker(to.agent);
+    if (remote) {
+      if (!opts.remoteIncarnation) throw new SwarmError("invalid", `${to.agent} is on another host, and this host is not in a mesh`);
+      if (remote.host === opts.selfHost) throw new SwarmError("invalid", `${remote.host} is this host; name the worker ${remote.agent}`);
+      const announced = opts.remoteIncarnation(remote.host, remote.agent);
+      if (announced !== to.incarnation) throw new SwarmError("invalid", `${to.incarnation} is not the incarnation of ${remote.agent} that ${remote.host}'s log announced last${announced ? "" : " (none copied here yet)"}`);
+      return;
+    }
     if (store.activeIncarnationId(to.agent) !== to.incarnation) throw new SwarmError("invalid", `${to.incarnation} is not the active incarnation of ${to.agent}`);
   };
   const operatorOnly = (caller: SwarmCaller) => {
@@ -416,6 +434,47 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
       // is a guard, not reachable through replication (no mutation control).
       if (!run || run.movedFrom !== host || run.movedTo || seq <= (run.movedFromSeq ?? 0)) return;
       api.noteDiverged(ev.runId, host, [{ seq, kind: `${ev.kind}${ev.unitId ? ` ${ev.unitId}` : ""}`, detail: String(ev.detail ?? "").slice(0, 300) }]);
+    },
+
+    // Checks an agent's incarnation token on this host, for requests this host signs and logs for it (relayed
+    // work, bids). Returns the agent name.
+    requireAgent(caller: SwarmCaller): string {
+      if (caller.kind !== "agent") throw new SwarmError("forbidden", "only an agent with its incarnation token relays work or bids");
+      return actorOf(caller).name;
+    },
+
+    // Work a worker on another host relayed through that host's signed log (copied here; same transaction as
+    // the copied entry). Applied as worker "agent@host" under the usual fencing, only if that host's log
+    // announced this incarnation last. Every outcome is an event; nothing here throws for a refusal.
+    applyRemoteWork(host: string, seq: number, w: WorkRelay): "applied" | "refused" | "not_here" {
+      const run = store.run(w.runId);
+      if (!run || run.movedTo) return "not_here";
+      const name = `${w.agent}@${host}`;
+      try {
+        return store.write((tx) => {
+          const announced = opts.remoteIncarnation?.(host, w.agent) ?? null;
+          if (announced !== w.incarnation) throw new SwarmError("forbidden", `incarnation ${w.incarnation} of ${name} is not the one ${host}'s log announced last`);
+          const actor: Actor = { role: "worker", name, incarnation: w.incarnation };
+          const at = now();
+          const { run, units } = settle(tx, w.runId, at);
+          const unit = unitIn(units, w.unitId);
+          const by = `${name} via ${host}#${seq}`;
+          if (w.action === "start") {
+            tx.saveUnit(startUnit(run, unit, actor, w.epoch, at));
+            tx.event(w.runId, w.unitId, "running", by, `epoch ${w.epoch}`);
+          } else if (w.action === "heartbeat") {
+            tx.saveUnit(renewLease(run, unit, actor, w.epoch, at, w.seconds));
+          } else {
+            tx.saveUnit(submitUnit(run, unit, actor, w.epoch, w.branch!, w.commit!, at));
+            tx.event(w.runId, w.unitId, "submitted", by, JSON.stringify({ branch: w.branch, commit: w.commit, epoch: w.epoch, evidence: (w.evidence ?? "").slice(0, 4000) }));
+          }
+          return "applied" as const;
+        });
+      } catch (e) {
+        if (!(e instanceof SwarmError)) throw e;
+        store.write((tx) => { tx.run(w.runId); tx.event(w.runId, w.unitId, "remote_refused", `${name} via ${host}#${seq}`, `${w.action} epoch ${w.epoch}: ${e.message}`.slice(0, 1000)); });
+        return "refused";
+      }
     },
 
     // A gate answer the run refused (stale state or revision, wrong move) is kept in the run's history.

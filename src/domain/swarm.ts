@@ -49,6 +49,9 @@ export type WorkUnit = {
   // Merge commit on the integration branch, recorded when the coordinator integrates the verified commit.
   mergeCommit: string | null;
   fixRounds: number;
+  // What a host must offer to take this unit (harness or model names from its capability descriptor). Empty or
+  // absent: any host. Only matches offers to hosts; assignment stays the coordinator's or operator's decision.
+  needs?: string[];
 };
 
 export type RunState = "decomposing" | "awaiting_decomposition_gate" | "running" | "frozen" | "integrating" | "reviewing" | "awaiting_approval" | "approved" | "stopped";
@@ -293,6 +296,7 @@ export function freezeIfCoordinatorLost(run: SwarmRun, now: Date): SwarmRun {
 }
 
 export function transferCoordinator(run: SwarmRun, actor: Actor, to: { agent: string; incarnation: string }, now: Date, seconds = DEFAULT_LEASE_SECONDS): SwarmRun {
+  if (remoteWorker(to.agent)) throw new SwarmError("invalid", "the coordinator runs on the run's host; agent@host names are for workers");
   if (actor.role !== "operator") throw new SwarmError("forbidden", "only the operator may transfer a coordinator lease");
   requireOpen(run);
   if (to.agent === run.reviewer) throw new SwarmError("forbidden", `${to.agent} is the reviewer of run ${run.id}; name another reviewer first`);
@@ -360,9 +364,18 @@ export function recordSpend(run: SwarmRun, actor: Actor, coordEpoch: number | nu
 }
 
 const ID = /^[A-Za-z0-9._-]{1,80}$/;
+// A worker on another mesh host is named agent@host. Its incarnation is the one that host's signed log
+// announced last; only workers may be remote (coordinator and reviewer stay on the run's host).
+const WORKER = /^[A-Za-z0-9._-]{1,64}(@[A-Za-z0-9._-]{1,64})?$/;
+export function remoteWorker(name: string): { agent: string; host: string } | null {
+  const m = /^([A-Za-z0-9._-]{1,64})@([A-Za-z0-9._-]{1,64})$/.exec(name);
+  return m ? { agent: m[1]!, host: m[2]! } : null;
+}
 // Run id of events that belong to no run (incarnation starts). No run may take it.
 export const NO_RUN = "-";
-export type UnitPlanItem = Pick<WorkUnit, "id" | "title" | "ownedPaths" | "dependsOn" | "verify">;
+export type UnitPlanItem = Pick<WorkUnit, "id" | "title" | "ownedPaths" | "dependsOn" | "verify"> & { needs?: string[] };
+const NEED = /^[A-Za-z0-9._:/-]{1,64}$/;
+const needsOk = (v: unknown) => v === undefined || (Array.isArray(v) && v.length <= 8 && v.every((x) => typeof x === "string" && NEED.test(x)));
 export function validateUnitPlan(runId: string, plan: UnitPlanItem[]): WorkUnit[] {
   if (plan.length === 0) throw new SwarmError("invalid", "a decomposition needs at least one unit");
   if (plan.length > UNIT_LIMITS.units) throw new SwarmError("invalid", `a plan takes at most ${UNIT_LIMITS.units} units`);
@@ -371,6 +384,7 @@ export function validateUnitPlan(runId: string, plan: UnitPlanItem[]): WorkUnit[
     if (!Array.isArray(u.ownedPaths) || u.ownedPaths.length > UNIT_LIMITS.ownedPaths || u.ownedPaths.some((p) => typeof p !== "string" || p.length > UNIT_LIMITS.pathChars)) throw new SwarmError("invalid", `a unit owns at most ${UNIT_LIMITS.ownedPaths} paths of ${UNIT_LIMITS.pathChars} characters`);
     if (typeof u.verify !== "string" || u.verify.length > UNIT_LIMITS.verifyChars) throw new SwarmError("invalid", `verification command must be at most ${UNIT_LIMITS.verifyChars} characters`);
     if (!Array.isArray(u.dependsOn) || u.dependsOn.length > UNIT_LIMITS.units) throw new SwarmError("invalid", "dependsOn must be a list of unit ids");
+    if (!needsOk(u.needs)) throw new SwarmError("invalid", "needs must be at most 8 names of 1-64 characters [A-Za-z0-9._:/-]");
   }
   const ids = new Set<string>();
   for (const u of plan) {
@@ -406,7 +420,7 @@ export function validateUnitPlan(runId: string, plan: UnitPlanItem[]): WorkUnit[
     seen.set(id, 2);
   };
   for (const u of plan) visit(u.id);
-  return plan.map((u) => ({ id: u.id, title: u.title, ownedPaths: [...u.ownedPaths], dependsOn: [...u.dependsOn], verify: u.verify, runId, state: "offered", lease: null, epoch: 0, branch: null, commit: null, verifiedCommit: null, mergeCommit: null, fixRounds: 0 }));
+  return plan.map((u) => ({ id: u.id, title: u.title, ownedPaths: [...u.ownedPaths], dependsOn: [...u.dependsOn], verify: u.verify, ...(u.needs?.length ? { needs: [...u.needs] } : {}), runId, state: "offered", lease: null, epoch: 0, branch: null, commit: null, verifiedCommit: null, mergeCommit: null, fixRounds: 0 }));
 }
 
 // After a failed review or a rejected result the coordinator plans fix work. It goes through the operator's plan
@@ -505,13 +519,14 @@ export function recordLateResult(run: SwarmRun, unit: WorkUnit, actor: Actor, br
 const RUN_STATES: RunState[] = ["decomposing", "awaiting_decomposition_gate", "running", "frozen", "integrating", "reviewing", "awaiting_approval", "approved", "stopped"];
 const UNIT_STATES: UnitState[] = ["offered", "leased", "running", "submitted", "verified", "integrated", "outcome_unknown", "dropped"];
 const name = (v: unknown) => typeof v === "string" && ID.test(v);
+const worker = (v: unknown) => typeof v === "string" && WORKER.test(v);
 const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 const isoOk = (s: unknown) => typeof s === "string" && !Number.isNaN(Date.parse(s));
 const hexOrNull = (s: unknown) => s === null || (typeof s === "string" && COMMIT.test(s));
 function checkLease(l: unknown, what: string): void {
   if (l === null) return;
   const x = l as Lease;
-  if (!x || typeof x !== "object" || !name(x.holder) || typeof x.incarnation !== "string" || x.incarnation.length > 200 || !count(x.epoch) || x.epoch < 1 || !isoOk(x.expiresAt)) throw new SwarmError("invalid", `snapshot: ${what} lease is malformed`);
+  if (!x || typeof x !== "object" || !worker(x.holder) || typeof x.incarnation !== "string" || x.incarnation.length > 200 || !count(x.epoch) || x.epoch < 1 || !isoOk(x.expiresAt)) throw new SwarmError("invalid", `snapshot: ${what} lease is malformed`);
 }
 export function checkRunSnapshot(run: SwarmRun, units: WorkUnit[]): void {
   const bad = (m: string) => new SwarmError("invalid", `snapshot: ${m}`);
@@ -528,7 +543,7 @@ export function checkRunSnapshot(run: SwarmRun, units: WorkUnit[]): void {
   if (!count(run.coordinatorEpoch) || (run.coordinator && run.coordinator.epoch !== run.coordinatorEpoch)) throw bad("coordinator epoch is not valid");
   if (typeof run.spentUsd !== "number" || !Number.isFinite(run.spentUsd) || run.spentUsd < 0) throw bad("spent is not valid");
   if (typeof run.overBudget !== "boolean" || run.overBudget !== run.spentUsd > run.task.limits.maxSpendUsd) throw bad("overBudget does not match spent");
-  if (!Array.isArray(run.agents) || run.agents.length > 1000 || run.agents.some((a) => !name(a)) || new Set(run.agents).size !== run.agents.length) throw bad("agents list is not valid");
+  if (!Array.isArray(run.agents) || run.agents.length > 1000 || run.agents.some((a) => !worker(a)) || new Set(run.agents).size !== run.agents.length) throw bad("agents list is not valid");
   if (!count(run.revision) || run.revision < 1 || (run.fixPlans !== undefined && !count(run.fixPlans)) || !isoOk(run.startedAt)) throw bad("revision, fix plans or start time is not valid");
   if (!Array.isArray(units) || units.length > UNIT_LIMITS.units * 4) throw bad("too many units");
   const ids = new Set<string>();
@@ -554,6 +569,7 @@ export function checkRunSnapshot(run: SwarmRun, units: WorkUnit[]): void {
     if (typeof u.title !== "string" || u.title.length > UNIT_LIMITS.title || typeof u.verify !== "string" || u.verify.length > UNIT_LIMITS.verifyChars) throw bad(`unit ${u.id} title or verification is not valid`);
     if (!Array.isArray(u.ownedPaths) || !u.ownedPaths.length || u.ownedPaths.length > UNIT_LIMITS.ownedPaths || u.ownedPaths.some((x) => typeof x !== "string" || !x || x.length > UNIT_LIMITS.pathChars || x.startsWith("/") || x.split("/").includes(".."))) throw bad(`unit ${u.id} owned paths are not valid`);
     if (!Array.isArray(u.dependsOn) || u.dependsOn.some((d) => !ids.has(d) || d === u.id)) throw bad(`unit ${u.id} depends on a unit the run does not have`);
+    if (!needsOk(u.needs)) throw bad(`unit ${u.id} needs are not valid`);
   }
 }
 
@@ -565,4 +581,10 @@ export function newRun(id: string, task: Task, now: Date, coordinatorAgent: stri
   if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(task.repository)) throw new SwarmError("invalid", "repository must be a https://github.com/<owner>/<repo> URL");
   if (!COMMIT.test(task.baseCommit)) throw new SwarmError("invalid", "base commit must be a full 40-character hex id");
   return { id, task: { ...task, limits: validateLimits(task.limits) }, state: "decomposing", frozenFrom: null, coordinatorAgent, reviewer, coordinator: null, coordinatorEpoch: 0, startedAt: iso(now), spentUsd: 0, overBudget: false, agents: [], revision: 1 };
+}
+
+// Whether a host's capability covers a unit's needs (spec 5.3 offers). Advisory: it lists where a unit could run.
+export function fitsNeeds(needs: string[] | undefined, offer: { harnesses: string[]; models: string[] }): boolean {
+  const have = new Set([...offer.harnesses, ...offer.models]);
+  return (needs ?? []).every((n) => have.has(n));
 }

@@ -9,7 +9,7 @@ import { requestUseCases } from "./application/requests.ts";
 import { RequestError } from "./domain/requests.ts";
 import { RoleError, type Caller } from "./domain/roles.ts";
 import type { SwarmUseCases } from "./application/swarm.ts";
-import { registerSwarmTools } from "./swarm-mcp.ts";
+import { registerMeshWorkTools, registerSwarmTools } from "./swarm-mcp.ts";
 import type { MeshUseCases } from "./application/mesh.ts";
 import type { LedgerUseCases } from "./application/ledger.ts";
 
@@ -117,6 +117,8 @@ export function buildMcpServer(deps: ControlDeps, principal?: Caller) {
       annotations: { readOnlyHint: true },
     }, async () => attempt(() => mesh.status()));
   }
+  const ledger = deps.ledger;
+  if (ledger && deps.swarm) registerMeshWorkTools(server, ledger, deps.swarm, principal);
   return server;
 }
 

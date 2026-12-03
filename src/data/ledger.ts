@@ -7,12 +7,51 @@ import type { Head, LogEntry } from "../domain/ledger.ts";
 
 export const entryHash = (body: LogEntry) => createHash("sha256").update(canonicalJson(body)).digest("hex");
 
+// Latest entry per host and key for the types the mesh-wide offer view reads, so it never scans whole chains.
+const LATEST: Record<string, (d: Record<string, any>) => string | null> = {
+  "swarm.run": (d) => (typeof d?.run?.id === "string" ? d.run.id : null),
+  "swarm.unit": (d) => (typeof d?.unit?.runId === "string" && typeof d.unit.id === "string" ? `${d.unit.runId}/${d.unit.id}` : null),
+  "swarm.bid": (d) => (typeof d?.runId === "string" && typeof d.unitId === "string" && typeof d.agent === "string" ? `${d.runId}/${d.unitId}/${d.agent}` : null),
+};
+export type LatestRow = { host: string; type: string; key: string; seq: number; data: unknown; at: string };
+
 export class LedgerStore {
   // Public so wiring can check the swarm store shares it: a copied move is applied in the entry's transaction.
   constructor(readonly db: Database) {
     db.run(`CREATE TABLE IF NOT EXISTS ledger_entries (host TEXT NOT NULL, seq INTEGER NOT NULL, hash TEXT NOT NULL, doc TEXT NOT NULL, PRIMARY KEY (host, seq))`);
     db.run(`CREATE INDEX IF NOT EXISTS ledger_entries_type ON ledger_entries (json_extract(doc, '$.body.type'))`);
     db.run(`CREATE TABLE IF NOT EXISTS ledger_cursors (name TEXT PRIMARY KEY, value INTEGER NOT NULL)`);
+    db.run(`CREATE TABLE IF NOT EXISTS ledger_latest (host TEXT NOT NULL, type TEXT NOT NULL, key TEXT NOT NULL, seq INTEGER NOT NULL, doc TEXT NOT NULL, PRIMARY KEY (host, type, key))`);
+    // A database from before this table: index what is already held, once.
+    if (this.cursor("latest-indexed") !== 1) {
+      this.db.transaction(() => {
+        for (const r of this.db.query<{ doc: string }, []>("SELECT doc FROM ledger_entries WHERE json_extract(doc, '$.body.type') IN ('swarm.run', 'swarm.unit', 'swarm.bid') ORDER BY host, seq").all()) this.index(JSON.parse(r.doc));
+        this.setCursor("latest-indexed", 1);
+      }).immediate();
+    }
+  }
+
+  private index(doc: Signed<LogEntry>): void {
+    const keyOf = LATEST[doc.body.type];
+    const key = keyOf?.(doc.body.data as Record<string, unknown>);
+    if (!key) return;
+    this.db.query("INSERT INTO ledger_latest (host, type, key, seq, doc) VALUES (?, ?, ?, ?, ?) ON CONFLICT (host, type, key) DO UPDATE SET seq = excluded.seq, doc = excluded.doc WHERE excluded.seq > ledger_latest.seq").run(doc.body.host, doc.body.type, key, doc.body.seq, JSON.stringify(doc));
+  }
+
+  // The newest entry per host and key of one type (swarm.run, swarm.unit or swarm.bid).
+  latest(type: string): LatestRow[] {
+    return this.db.query<{ doc: string; key: string }, [string]>("SELECT doc, key FROM ledger_latest WHERE type = ? ORDER BY host, key").all(type).map((r) => {
+      const d = JSON.parse(r.doc) as Signed<LogEntry>;
+      return { host: d.body.host, type, key: r.key, seq: d.body.seq, data: d.body.data, at: d.body.at };
+    });
+  }
+
+  // The incarnation a host's log last announced for one of its agents (the event that starts one), or null.
+  announcedIncarnation(host: string, agent: string): string | null {
+    const r = this.db.query<{ inc: string }, [string, string]>(
+      "SELECT json_extract(json_extract(doc, '$.body.data.detail'), '$.incarnation') AS inc FROM ledger_entries WHERE host = ? AND json_extract(doc, '$.body.type') = 'swarm.event' AND json_extract(doc, '$.body.data.kind') = 'incarnation_started' AND json_valid(json_extract(doc, '$.body.data.detail')) AND json_extract(json_extract(doc, '$.body.data.detail'), '$.agent') = ? ORDER BY seq DESC LIMIT 1",
+    ).get(host, agent);
+    return typeof r?.inc === "string" ? r.inc : null;
   }
 
   head(host: string): Head | null {
@@ -36,6 +75,7 @@ export class LedgerStore {
       const verdict = decide(this.head(doc.body.host), this.held(doc.body.host, doc.body.seq));
       if (verdict === "append") {
         this.db.query("INSERT INTO ledger_entries (host, seq, hash, doc) VALUES (?, ?, ?, ?)").run(doc.body.host, doc.body.seq, hash, JSON.stringify(doc));
+        this.index(doc);
         onAppend?.();
       }
       return verdict;
@@ -59,6 +99,7 @@ export class LedgerStore {
     const run = this.db.transaction(() => {
       const { doc, hash } = make(this.head(host));
       this.db.query("INSERT INTO ledger_entries (host, seq, hash, doc) VALUES (?, ?, ?, ?)").run(host, doc.body.seq, hash, JSON.stringify(doc));
+      this.index(doc);
       after?.();
       return doc;
     });

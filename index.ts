@@ -93,7 +93,10 @@ const store = new Store(process.env.FLEET_CONTROL_DB ?? ":memory:");
 const commands = new Commands(store.db);
 // Swarm runs share the service database. The sweep only freezes lost coordinators and marks expired units
 // outcome_unknown; it never reassigns work.
-const swarm = swarmUseCases(new SwarmStore(store.db));
+// Workers on other mesh hosts (agent@host) are checked against the incarnation that host's signed log announced.
+let ledgerStore: LedgerStore | undefined;
+const meshName = process.env.FLEET_CONTROL_MESH_NAME || undefined;
+const swarm = swarmUseCases(new SwarmStore(store.db), undefined, meshName ? { selfHost: meshName, remoteIncarnation: (host, agent) => ledgerStore?.announcedIncarnation(host, agent) ?? null } : {});
 setInterval(() => {
   // A failure of the sweep itself (for example the open-run query) is logged, never thrown out of the timer.
   try {
@@ -222,7 +225,7 @@ const meshSetup = () => {
   const swarmRef = () => swarm;
   const ledger = ledgerUseCases({
     // Same database as the swarm store: a copied move is applied in the transaction that stores its entry.
-    store: new LedgerStore(store.db),
+    store: (ledgerStore = new LedgerStore(store.db)),
     membership: () => mesh.membership(),
     operatorKey: settings.operatorKey,
     self: { name: settings.name, signer },
@@ -230,6 +233,8 @@ const meshSetup = () => {
     onMovedAway: (runId, to, by, move) => { if (swarmRef().markMoved(runId, to, by, move)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
     hostLive: (host) => mesh.status().hosts.some((h) => h.name === host && h.status === "live"),
     onCopiedEvent: (host, seq, ev) => swarmRef().noteCopiedEvent(host, seq, ev),
+    liveHosts: () => mesh.status().hosts.filter((h) => h.status === "live" && h.capability).map((h) => ({ name: h.name, harnesses: h.capability!.harnesses, models: h.capability!.models })),
+    onCopiedWork: (host, seq, w) => { const r = swarmRef().applyRemoteWork(host, seq, w); if (r !== "not_here") console.log(`swarm: work from ${host}#${seq} on ${w.runId}/${w.unitId} ${w.action}: ${r}`); },
   });
   console.log(`mesh on as ${settings.name}, host key ${signer.publicKey}`);
   let running = false;

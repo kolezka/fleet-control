@@ -6,6 +6,55 @@ type Target = { file: string; test: string; mutations: Array<[string, string, st
 
 const targets: Target[] = [
   {
+    file: "src/application/swarm.ts",
+    test: "src/mesh-work-offline.test.ts",
+    mutations: [
+      ["remote assign skips announced incarnation", "if (announced !== to.incarnation) throw new SwarmError", "if (false) throw new SwarmError"],
+      ["remote assign to self host", "if (remote.host === opts.selfHost) throw", "if (false) throw"],
+      ["relayed work skips announced incarnation", "if (announced !== w.incarnation) throw new SwarmError", "if (false) throw new SwarmError"],
+      ["relayed work acts as bare agent", "const name = `${w.agent}@${host}`;", "const name = w.agent;"],
+      ["relay refusal not logged", 'tx.event(w.runId, w.unitId, "remote_refused"', 'void (w.runId, w.unitId, "remote_refused"'],
+      ["requireAgent lets operator", 'if (caller.kind !== "agent") throw new SwarmError("forbidden", "only an agent with', 'if (false) throw new SwarmError("forbidden", "only an agent with'],
+    ],
+  },
+  {
+    file: "src/application/ledger.ts",
+    test: "src/mesh-work-offline.test.ts",
+    mutations: [
+      ["copied work not applied", 'entry.type === "swarm.work" && deps.onCopiedWork ? () => copiedWork(entry)', 'entry.type === "swarm.work" && deps.onCopiedWork ? undefined'],
+      ["offers ignore dependencies", "&& u.dependsOn.every((d) => done.has(d)));", ");"],
+      ["offers ignore needs", "fits: hosts.filter((h) => fitsNeeds(u.needs, h))", "fits: hosts.filter((h) => fitsNeeds([], h))"],
+      ["expired bids shown", ".filter((b) => Date.parse(b.expiresAt) > at);", ";"],
+      ["bid on unoffered unit", "if (!run?.units.some((u) => u.id === bid.unitId)) throw", "if (false) throw"],
+      ["bid lifetime unbounded", "if (life <= 0 || life > 24 * 3600_000) throw", "if (false) throw"],
+      ["relay to run held here", "if (held.host === self.name) throw", "if (false) throw"],
+      ["assignedHere ignores holder", "filter((u) => u.lease?.holder === me)", "filter((u) => !!u.lease)"],
+    ],
+  },
+  {
+    file: "src/domain/swarm.ts",
+    test: "src/mesh-work-offline.test.ts",
+    mutations: [
+      ["remote coordinator allowed", 'if (remoteWorker(to.agent)) throw new SwarmError("invalid", "the coordinator runs', 'if (false) throw new SwarmError("invalid", "the coordinator runs'],
+      ["needs dropped from units", "...(u.needs?.length ? { needs: [...u.needs] } : {})", "...({})"],
+    ],
+  },
+  {
+    file: "src/domain/ledger.ts",
+    test: "src/mesh-work-offline.test.ts",
+    mutations: [
+      ["submit relay without commit", 'if (w.action === "submit" && (', 'if (false && ('],
+    ],
+  },
+  {
+    file: "src/data/ledger.ts",
+    test: "src/mesh-work-offline.test.ts",
+    mutations: [
+      ["announced incarnation is the oldest", "ORDER BY seq DESC LIMIT 1\",", "ORDER BY seq ASC LIMIT 1\","],
+      ["latest index keeps old seq", "WHERE excluded.seq > ledger_latest.seq", "WHERE excluded.seq < ledger_latest.seq"],
+    ],
+  },
+  {
     file: "src/domain/swarm.ts",
     test: "src/ledger-http-offline.test.ts",
     mutations: [
@@ -207,7 +256,7 @@ const targets: Target[] = [
     test: "src/swarm-mcp-offline.test.ts",
     mutations: [
       ["operator permission", "requirePermission(principal, \"answer\");", ""],
-      ["agent permission", "requirePermission(principal, \"write\");", ""],
+      ["agent permission", "requirePermission(principal, \"write\");\n    return { kind: \"agent\", role,", "return { kind: \"agent\", role,"],
       ["partial credential becomes operator", "if (given > 0) throw", "if (false) throw"],
       ["via not passed", "via: principal?.name };", "};"],
     ],
@@ -416,7 +465,7 @@ const targets: Target[] = [
     test: "src/application/ledger.test.ts",
     mutations: [
       ["hash ignores body", "createHash(\"sha256\").update(canonicalJson(body))", "createHash(\"sha256\").update(body.host)"],
-      ["head is oldest", "ORDER BY seq DESC LIMIT 1", "ORDER BY seq LIMIT 1"],
+      ["head is oldest", "WHERE host = ? ORDER BY seq DESC LIMIT 1\").get(host);\n    return r ? { host, seq: r.seq", "WHERE host = ? ORDER BY seq LIMIT 1\").get(host);\n    return r ? { host, seq: r.seq"],
       ["page not cut by size", "if (entries.length && bytes > maxBytes) return { entries, more: true };", ""],
     ],
   },

@@ -84,6 +84,44 @@ export function acceptRehome(signed: Signed<unknown>, operatorKey: string, host:
   return d;
 }
 
+// A worker on one host acting on a unit of a run held by another host. Its own host checks the worker's
+// incarnation token and logs the request in its signed chain; the host holding the run applies it when it
+// copies the entry, as worker "agent@<signing host>" under the usual lease fencing. A refusal is logged there.
+export type WorkAction = "start" | "heartbeat" | "submit";
+export type WorkRelay = { runId: string; unitId: string; agent: string; incarnation: string; epoch: number; action: WorkAction; seconds?: number; branch?: string; commit?: string; evidence?: string };
+const ID80 = /^[A-Za-z0-9._-]{1,80}$/;
+const AGENT = /^[A-Za-z0-9._-]{1,64}$/;
+export function parseWork(v: unknown): WorkRelay {
+  const w = v as Record<string, unknown> | null;
+  if (!w || typeof w !== "object") throw new MeshError("invalid", "not a work request");
+  const extra = Object.keys(w).filter((k) => !["runId", "unitId", "agent", "incarnation", "epoch", "action", "seconds", "branch", "commit", "evidence"].includes(k));
+  if (extra.length) throw new MeshError("invalid", `work request has unknown fields: ${extra.join(", ")}`);
+  if (typeof w.runId !== "string" || !ID80.test(w.runId) || typeof w.unitId !== "string" || !ID80.test(w.unitId)) throw new MeshError("invalid", "work request run or unit id is not valid");
+  if (typeof w.agent !== "string" || !AGENT.test(w.agent) || typeof w.incarnation !== "string" || w.incarnation.length < 1 || w.incarnation.length > 64) throw new MeshError("invalid", "work request agent or incarnation is not valid");
+  if (typeof w.epoch !== "number" || !Number.isSafeInteger(w.epoch) || w.epoch < 1) throw new MeshError("invalid", "work request epoch must be a positive integer");
+  if (w.action !== "start" && w.action !== "heartbeat" && w.action !== "submit") throw new MeshError("invalid", "work request action must be start, heartbeat or submit");
+  if (w.seconds !== undefined && (typeof w.seconds !== "number" || !Number.isSafeInteger(w.seconds) || w.seconds < 1 || w.seconds > 900)) throw new MeshError("invalid", "work request seconds must be 1..900");
+  if (w.action === "submit" && (typeof w.branch !== "string" || !w.branch || w.branch.length > 200 || typeof w.commit !== "string" || !/^[0-9a-f]{40}$/.test(w.commit))) throw new MeshError("invalid", "a submit needs a branch and a 40-hex commit");
+  if (w.evidence !== undefined && (typeof w.evidence !== "string" || w.evidence.length > 4000)) throw new MeshError("invalid", "work request evidence is at most 4000 characters");
+  return w as WorkRelay;
+}
+
+// An advisory bid (spec 5.3): an agent says it could take a unit, on which host, with what, and how long.
+// Logged in the bidder's own host chain; it never assigns anything.
+export type Bid = { runId: string; unitId: string; agent: string; incarnation: string; model: string; estimateMinutes: number; note: string; expiresAt: string };
+export function parseBid(v: unknown): Bid {
+  const b = v as Record<string, unknown> | null;
+  if (!b || typeof b !== "object") throw new MeshError("invalid", "not a bid");
+  const extra = Object.keys(b).filter((k) => !["runId", "unitId", "agent", "incarnation", "model", "estimateMinutes", "note", "expiresAt"].includes(k));
+  if (extra.length) throw new MeshError("invalid", `bid has unknown fields: ${extra.join(", ")}`);
+  if (typeof b.runId !== "string" || !ID80.test(b.runId) || typeof b.unitId !== "string" || !ID80.test(b.unitId)) throw new MeshError("invalid", "bid run or unit id is not valid");
+  if (typeof b.agent !== "string" || !AGENT.test(b.agent) || typeof b.incarnation !== "string" || b.incarnation.length < 1 || b.incarnation.length > 64) throw new MeshError("invalid", "bid agent or incarnation is not valid");
+  if (typeof b.model !== "string" || b.model.length > 64 || typeof b.note !== "string" || b.note.length > 1000) throw new MeshError("invalid", "bid model or note is too long");
+  if (typeof b.estimateMinutes !== "number" || !Number.isSafeInteger(b.estimateMinutes) || b.estimateMinutes < 1 || b.estimateMinutes > 10080) throw new MeshError("invalid", "bid estimate must be 1..10080 minutes");
+  if (!isoTime(b.expiresAt)) throw new MeshError("invalid", "bid expiresAt must be an ISO time");
+  return b as Bid;
+}
+
 export function acceptGate(signed: Signed<unknown>, operatorKey: string, host: string, now: Date): GateDecision {
   if (signed.signer !== operatorKey) throw new MeshError("forbidden", "gate decision is not signed by the operator key");
   const g = signed.body as Record<string, unknown> | null;
