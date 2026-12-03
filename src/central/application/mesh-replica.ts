@@ -101,24 +101,25 @@ export function meshReplica(deps: { store: MeshReplicaStore; operatorKey: string
     membership: loadMembership,
     entries: (host: string, after: number, limit: number) => store.entriesAfter(host, after, Math.min(Math.max(1, limit), REPLICA_PAGE)),
     // Runs waiting for an operator answer, from the newest run snapshot each host logged. A run marked moved
-    // away is skipped; when two hosts hold an unmoved copy, the newer snapshot wins. Read-only: answers are
+    // away is skipped; when two hosts hold an unmoved copy, the later move wins, as on the hosts. Read-only: answers are
     // signed by the operator key and sent to the run's host.
     async inbox(): Promise<InboxItem[]> {
-      const latest = new Map<string, InboxItem & { moved: boolean }>();
+      const latest = new Map<string, InboxItem & { moved: boolean; moveAt: string }>();
       for (const doc of await store.ofType("swarm.run")) {
-        const run = (doc.body.data as { run?: { id?: string; state?: string; revision?: number; task?: { title?: string }; spentUsd?: number; movedTo?: string } })?.run;
+        const run = (doc.body.data as { run?: { id?: string; state?: string; revision?: number; task?: { title?: string }; spentUsd?: number; movedTo?: string; move?: { issuedAt?: string } } })?.run;
         if (!run?.id || typeof run.state !== "string") continue;
-        const item = { runId: run.id, host: doc.body.host, seq: doc.body.seq, state: run.state, revision: run.revision ?? 0, title: run.task?.title ?? "", spentUsd: run.spentUsd ?? 0, at: doc.body.at, moved: !!run.movedTo };
+        const item = { runId: run.id, host: doc.body.host, seq: doc.body.seq, state: run.state, revision: run.revision ?? 0, title: run.task?.title ?? "", spentUsd: run.spentUsd ?? 0, at: doc.body.at, moved: !!run.movedTo, moveAt: run.move?.issuedAt ?? "" };
         const key = `${doc.body.host}/${run.id}`;
         latest.set(key, item); // ofType is ordered by seq within a host
       }
-      const byRun = new Map<string, InboxItem & { moved: boolean }>();
+      const byRun = new Map<string, InboxItem & { moved: boolean; moveAt: string }>();
       for (const it of latest.values()) {
         if (it.moved) continue;
         const prev = byRun.get(it.runId);
-        if (!prev || it.at > prev.at) byRun.set(it.runId, it);
+        // Same rule as the hosts (liveRuns): the copy from the later move wins; host clocks do not decide.
+        if (!prev || it.moveAt > prev.moveAt || (it.moveAt === prev.moveAt && it.at > prev.at)) byRun.set(it.runId, it);
       }
-      return [...byRun.values()].filter((i) => GATE_STATES.has(i.state)).map(({ moved: _m, ...i }) => i).sort((a, b) => a.at.localeCompare(b.at));
+      return [...byRun.values()].filter((i) => GATE_STATES.has(i.state)).map(({ moved: _m, moveAt: _a, ...i }) => i).sort((a, b) => a.at.localeCompare(b.at));
     },
   };
 }

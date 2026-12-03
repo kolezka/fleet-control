@@ -447,8 +447,12 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
     // the copied entry). Applied as worker "agent@host" under the usual fencing, only if that host's log
     // announced this incarnation last. Every outcome is an event; nothing here throws for a refusal.
     applyRemoteWork(host: string, seq: number, w: WorkRelay): "applied" | "refused" | "not_here" {
+      // Addressed to another host (run ids are not unique across hosts), or a copy that moved: not ours. Work
+      // the worker sent to the host this run moved from (its host had not copied the move yet) is ours: the
+      // move ended those leases, so fencing refuses it with an event instead of losing it.
       const run = store.run(w.runId);
       if (!run || run.movedTo) return "not_here";
+      if (w.holder !== opts.selfHost && !(run.movedFrom && w.holder === run.movedFrom)) return "not_here";
       const name = `${w.agent}@${host}`;
       try {
         return store.write((tx) => {
@@ -472,7 +476,7 @@ export function swarmUseCases(store: SwarmStore, now: () => Date = () => new Dat
         });
       } catch (e) {
         if (!(e instanceof SwarmError)) throw e;
-        store.write((tx) => { tx.run(w.runId); tx.event(w.runId, w.unitId, "remote_refused", `${name} via ${host}#${seq}`, `${w.action} epoch ${w.epoch}: ${e.message}`.slice(0, 1000)); });
+        store.write((tx) => { tx.run(w.runId); tx.event(w.runId, w.unitId, "remote_refused", `${name} via ${host}#${seq}`, JSON.stringify({ action: w.action, epoch: w.epoch, error: e.message.slice(0, 1000), ...(w.action === "submit" ? { branch: w.branch, commit: w.commit } : {}) })); });
         return "refused";
       }
     },

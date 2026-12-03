@@ -3,7 +3,7 @@
 // signature, member key, and link to the previous entry. Swarm events are mirrored into the own chain, and
 // operator-signed gate decisions are applied to a run held here and logged, so their proof travels with the log.
 import { acceptGate, acceptRehome, checkLink, GENESIS, MAX_DATA_BYTES, parseBid, parseEntry, parseRehome, parseWork, type Bid, type GateDecision, type Head, type LogEntry, type RehomeDecision, type WorkRelay } from "../domain/ledger.ts";
-import { fitsNeeds, isDivergentKind, type MoveMark, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
+import { budgetProblem, fitsNeeds, isDivergentKind, type MoveMark, type SwarmRun, type WorkUnit } from "../domain/swarm.ts";
 import { canonicalJson, keyForEntry, MeshError, type Membership, type Signed } from "../domain/mesh.ts";
 import { createHash } from "node:crypto";
 import { verifySigned, type Signer } from "../data/host-key.ts";
@@ -135,6 +135,9 @@ export function ledgerUseCases(deps: {
     }
     return out;
   };
+  // Every open, unmoved copy of a run id (one per host), for callers that must pick by unit rather than by id.
+  const liveCopies = (runId: string): { host: string; run: SwarmRun }[] =>
+    store.latest("swarm.run").map((r) => ({ host: r.host, run: (r.data as { run?: SwarmRun }).run })).filter((x): x is { host: string; run: SwarmRun } => !!x.run && x.run.id === runId && !x.run.movedTo && x.run.state !== "approved" && x.run.state !== "stopped");
   const unitsOf = (host: string, runId: string): WorkUnit[] =>
     store.latest("swarm.unit").filter((r) => r.host === host && (r.data as { unit?: WorkUnit }).unit?.runId === runId).map((r) => (r.data as { unit: WorkUnit }).unit);
 
@@ -364,7 +367,10 @@ export function ledgerUseCases(deps: {
       const at = now().getTime();
       const bids = store.latest("swarm.bid").map((r) => ({ ...(r.data as Bid), host: r.host })).filter((b) => Date.parse(b.expiresAt) > at);
       const hosts = deps.liveHosts?.() ?? [];
-      const runs = [...liveRuns().values()].filter((x) => x.run.state === "running").map(({ host, run }) => {
+      // Spec 5.4: past any limit a run offers nothing new; a run on a host not seen live offers nothing either.
+      const live = new Set(hosts.map((h) => h.name));
+      const open = (run: SwarmRun) => run.state === "running" && !budgetProblem(run, "", new Date(at)); // "" = a new agent: a full run offers nothing
+      const runs = [...liveRuns().values()].filter((x) => open(x.run) && live.has(x.host)).map(({ host, run }) => {
         const units = unitsOf(host, run.id);
         const done = new Set(units.filter((u) => u.state === "verified" || u.state === "integrated").map((u) => u.id));
         const ready = units.filter((u) => (u.state === "offered" || u.state === "outcome_unknown") && u.dependsOn.every((d) => done.has(d)));
@@ -386,11 +392,22 @@ export function ledgerUseCases(deps: {
 
     // A worker on this host acting on a unit of a run another host holds. Its incarnation token was checked by
     // the caller; this host signs the request into its log, and the holding host applies it when it copies it.
-    relayWork(agent: string, incarnation: string, w: Omit<WorkRelay, "agent" | "incarnation">): { holder: string; seq: number } {
-      const work = parseWork({ ...w, agent, incarnation });
-      const held = liveRuns().get(work.runId);
-      if (!held) throw new MeshError("invalid", `no open run ${work.runId} in the logs held here`);
-      if (held.host === self.name) throw new MeshError("invalid", `run ${work.runId} is held on this host; use the local swarm tools`);
+    relayWork(agent: string, incarnation: string, w: Omit<WorkRelay, "agent" | "incarnation" | "holder">): { holder: string; seq: number } {
+      const me = `${agent}@${self.name}`;
+      // Run ids are not unique across hosts: prefer the open copy whose unit names this worker.
+      const copies = liveCopies(w.runId);
+      const held = copies.find((c) => unitsOf(c.host, w.runId).some((u) => u.id === w.unitId && u.lease?.holder === me)) ?? liveRuns().get(w.runId);
+      if (!held) throw new MeshError("invalid", `no open run ${w.runId} in the logs held here`);
+      if (held.host === self.name) throw new MeshError("invalid", `run ${w.runId} is held on this host; use the local swarm tools`);
+      const work = parseWork({ ...w, holder: held.host, agent, incarnation });
+      // Relay only what the holder could accept: this host's log must already announce the incarnation (else
+      // the holder refuses it), and the copy held here must lease the unit to agent@this-host.
+      if (store.announcedIncarnation(self.name, agent) !== incarnation) throw new MeshError("stale", `incarnation ${incarnation} of ${agent} is not in this host's log yet; retry after the next round`);
+      // A submit may also follow an expired lease (outcome_unknown): the holder then refuses it with an event
+      // that keeps the branch and commit for the operator's late-result decision.
+      const unit = unitsOf(held.host, w.runId).find((u) => u.id === w.unitId);
+      const late = w.action === "submit" && unit?.state === "outcome_unknown";
+      if (unit?.lease?.holder !== me && !late) throw new MeshError("forbidden", `unit ${w.unitId} of run ${w.runId} is not leased to ${me} in the copy held here`);
       const doc = append("swarm.work", work);
       return { holder: held.host, seq: doc.body.seq };
     },

@@ -21,7 +21,7 @@ import { SwarmStore } from "./src/data/swarm.ts";
 import { swarmUseCases } from "./src/application/swarm.ts";
 import { MeshStore } from "./src/data/mesh.ts";
 import { loadOrCreateHostKey, readPrivateFile } from "./src/data/host-key.ts";
-import { snapshotFetcher } from "./src/data/mesh-fetch.ts";
+import { parseAddressPins, snapshotFetcher } from "./src/data/mesh-fetch.ts";
 import { meshUseCases } from "./src/application/mesh.ts";
 import { LedgerStore } from "./src/data/ledger.ts";
 import { ledgerUseCases } from "./src/application/ledger.ts";
@@ -95,7 +95,7 @@ const commands = new Commands(store.db);
 // outcome_unknown; it never reassigns work.
 // Workers on other mesh hosts (agent@host) are checked against the incarnation that host's signed log announced.
 let ledgerStore: LedgerStore | undefined;
-const meshName = process.env.FLEET_CONTROL_MESH_NAME || undefined;
+const meshName = process.env.FLEET_CONTROL_MESH_NAME?.trim() || undefined;
 const swarm = swarmUseCases(new SwarmStore(store.db), undefined, meshName ? { selfHost: meshName, remoteIncarnation: (host, agent) => ledgerStore?.announcedIncarnation(host, agent) ?? null } : {});
 setInterval(() => {
   // A failure of the sweep itself (for example the open-run query) is logged, never thrown out of the timer.
@@ -209,17 +209,20 @@ const meshSetup = () => {
   let settings;
   try { settings = meshSettingsFromEnv(process.env); } catch (e) { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); }
   if (!settings) return undefined;
-  let signer, peerToken;
+  let signer, peerToken, pins, ca: string | undefined;
   try {
     signer = loadOrCreateHostKey(settings.keyFile);
+    pins = parseAddressPins(settings.addressPins);
+    ca = settings.caFile ? readFileSync(settings.caFile, "utf8") : undefined;
     peerToken = settings.peerTokenFile ? readPrivateFile(settings.peerTokenFile, "mesh peer token").trim() : null;
+    if (peerToken === "") throw new Error(`mesh peer token file ${settings.peerTokenFile} is empty`);
   } catch (e) { console.error(`mesh: ${e instanceof Error ? e.message : String(e)}`); process.exit(1); }
   const mesh = meshUseCases({
     store: new MeshStore(store.db),
     operatorKey: settings.operatorKey,
     self: { name: settings.name, signer },
     describe: () => ({ harnesses: settings.harnesses, models: settings.models, maxAgents: settings.maxAgents, runningAgents: (agentStore?.list() ?? []).filter((a) => keepsFleetRow(a.state)).length }),
-    fetchSnapshot: snapshotFetcher(peerToken),
+    fetchSnapshot: snapshotFetcher(peerToken, undefined, undefined, pins, ca),
     seeds: settings.seeds,
   });
   const swarmRef = () => swarm;
@@ -229,7 +232,7 @@ const meshSetup = () => {
     membership: () => mesh.membership(),
     operatorKey: settings.operatorKey,
     self: { name: settings.name, signer },
-    fetchEntries: snapshotFetcher(peerToken),
+    fetchEntries: snapshotFetcher(peerToken, undefined, undefined, pins, ca),
     onMovedAway: (runId, to, by, move) => { if (swarmRef().markMoved(runId, to, by, move)) console.log(`swarm: run ${runId} moved to ${to}; this host takes no more writes for it`); },
     hostLive: (host) => mesh.status().hosts.some((h) => h.name === host && h.status === "live"),
     onCopiedEvent: (host, seq, ev) => swarmRef().noteCopiedEvent(host, seq, ev),

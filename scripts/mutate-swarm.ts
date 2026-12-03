@@ -6,6 +6,60 @@ type Target = { file: string; test: string; mutations: Array<[string, string, st
 
 const targets: Target[] = [
   {
+    file: "src/application/swarm.ts",
+    test: "src/mesh-work-offline.test.ts",
+    mutations: [
+      ["remote work for another holder applied", "if (w.holder !== opts.selfHost && !(run.movedFrom && w.holder === run.movedFrom)) return \"not_here\";", ""],
+      ["moved-from work dropped", "if (w.holder !== opts.selfHost && !(run.movedFrom && w.holder === run.movedFrom)) return", "if (w.holder !== opts.selfHost) return"],
+      ["refused submit drops commit", "...(w.action === \"submit\" ? { branch: w.branch, commit: w.commit } : {})", ""],
+    ],
+  },
+  {
+    file: "src/application/ledger.ts",
+    test: "src/mesh-work-offline.test.ts",
+    mutations: [
+      ["relay before announcement", "if (store.announcedIncarnation(self.name, agent) !== incarnation) throw", "if (false) throw"],
+      ["late submit blocked", "const late = w.action === \"submit\" && unit?.state === \"outcome_unknown\";", "const late = false;"],
+      ["late for any action", "const late = w.action === \"submit\" && unit?.state === \"outcome_unknown\";", "const late = unit?.state === \"outcome_unknown\";"],
+      ["relay without held lease", "if (unit?.lease?.holder !== me && !late) throw", "if (false) throw"],
+      ["offers past limits", "run.state === \"running\" && !budgetProblem(run, \"\", new Date(at))", "run.state === \"running\""],
+      ["offers on dead host", "filter((x) => open(x.run) && live.has(x.host))", "filter((x) => open(x.run))"],
+    ],
+  },
+  {
+    file: "src/domain/mesh.ts",
+    test: "src/domain/mesh.test.ts",
+    mutations: [
+      ["succession allows dropped host", "if (!after) throw new MeshError(\"invalid\", `membership v${next.version} drops ${name}", "if (false) throw new MeshError(\"invalid\", `membership v${next.version} drops ${name}"],
+      ["succession allows lost key", "if (lost.length) throw", "if (false) throw"],
+    ],
+  },
+  {
+    file: "src/domain/ledger.ts",
+    test: "src/mesh-work-offline.test.ts",
+    mutations: [
+      ["work without holder", "if (typeof w.holder !== \"string\" || !AGENT.test(w.holder)) throw", "if (false) throw"],
+    ],
+  },
+  {
+    file: "src/data/mesh-fetch.ts",
+    test: "src/data/mesh-fetch.test.ts",
+    mutations: [
+      ["pin skips name check", "checkServerIdentity(name, cert)", "undefined"],
+      ["pin ignored", "const pinned = pins.get(target.hostname.toLowerCase());", "const pinned = undefined as string | undefined;"],
+      ["invalid pin address kept", "if (parsed !== m[2]!.toLowerCase()) throw", "if (false) throw"],
+      ["pin parse loose", "if (!m) throw new Error(`address pin", "if (false) throw new Error(`address pin"],
+    ],
+  },
+  {
+    file: "src/central/application/mesh-replica.ts",
+    test: "src/central/mesh-replica-routes-offline.test.ts",
+    mutations: [
+      ["inbox tie ignores time", "|| (it.moveAt === prev.moveAt && it.at > prev.at)", ""],
+      ["inbox by host clock", "if (!prev || it.moveAt > prev.moveAt || (it.moveAt === prev.moveAt && it.at > prev.at))", "if (!prev || it.at > prev.at)"],
+    ],
+  },
+  {
     // Needs CENTRAL_TEST_DATABASE_URL; without it the test skips and every mutation here shows as SURVIVED.
     file: "src/central/application/mesh-replica.ts",
     test: "src/central/mesh-replica-pg.test.ts",
@@ -29,7 +83,7 @@ const targets: Target[] = [
     mutations: [
       ["replica inbox keeps moved copies", "if (it.moved) continue;", ""],
       ["replica inbox shows all states", ".filter((i) => GATE_STATES.has(i.state))", ""],
-      ["replica inbox keeps older copy", "if (!prev || it.at > prev.at) byRun.set", "if (!prev) byRun.set"],
+      ["replica inbox keeps older copy", "if (!prev || it.moveAt > prev.moveAt || (it.moveAt === prev.moveAt && it.at > prev.at)) byRun.set", "if (!prev) byRun.set"],
     ],
   },
   {
@@ -438,7 +492,7 @@ const targets: Target[] = [
     mutations: [
       ["redirects followed", "redirect: \"error\", ", ""],
       ["no streamed cap", "if (size > maxBytes) { await reader.cancel(); throw", "if (false) { await reader.cancel(); throw"],
-      ["token not sent", "headers: token ? { authorization: `Bearer ${token}` } : {}", "headers: {}"],
+      ["token not sent", "const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};", "const headers: Record<string, string> = {};"],
     ],
   },
   {

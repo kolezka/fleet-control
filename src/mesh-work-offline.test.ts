@@ -6,6 +6,7 @@ import { Auth, parseTokens, tokenLine } from "./auth.ts";
 import { Commands } from "./data/commands.ts";
 import { Deliverer } from "./application/delivery.ts";
 import { Store } from "./data/store.ts";
+import { parseWork } from "./domain/ledger.ts";
 import { MeshStore } from "./data/mesh.ts";
 import { LedgerStore } from "./data/ledger.ts";
 import { SwarmStore } from "./data/swarm.ts";
@@ -22,6 +23,7 @@ const TOKENS = { operator: "operator-token-0123456789", agent: "agent-token-0123
 const operatorKey = signerFromPem(newKeyPem());
 type Host = { name: string; mesh: MeshUseCases; ledger: LedgerUseCases; swarm: SwarmUseCases; store: LedgerStore; server: ReturnType<typeof serve>; signer: ReturnType<typeof signerFromPem> };
 const hosts: Host[] = [];
+const hidden = new Set<string>(); // hosts the fixture treats as not seen live
 
 function start(name: string, offer: { harnesses: string[]; models: string[] }): Host {
   const store = new Store(":memory:");
@@ -35,7 +37,7 @@ function start(name: string, offer: { harnesses: string[]; models: string[] }): 
   const ledger = ledgerUseCases({
     store: ledgerStore, membership: () => mesh.membership(), operatorKey: operatorKey.publicKey, self: { name, signer }, fetchEntries: fetchJson,
     hostLive: () => false,
-    liveHosts: () => mesh.status().hosts.filter((h) => h.status === "live" && h.capability).map((h) => ({ name: h.name, harnesses: h.capability!.harnesses, models: h.capability!.models })),
+    liveHosts: () => mesh.status().hosts.filter((h) => h.status === "live" && h.capability && !hidden.has(h.name)).map((h) => ({ name: h.name, harnesses: h.capability!.harnesses, models: h.capability!.models })),
     onCopiedWork: (host, seq, w) => { swarm.applyRemoteWork(host, seq, w); },
   });
   ledger.acceptOwnChain();
@@ -127,6 +129,10 @@ test("the remote worker sees its lease, starts and submits through its own host'
   expect(() => b.ledger.relayWork("w", w1.incarnation, { runId: "nope", unitId: "u1", epoch: 1, action: "start" })).toThrow("no open run nope");
   expect(() => a.ledger.relayWork("coord", coord.incarnation, { runId: "r1", unitId: "u1", epoch: 1, action: "start" })).toThrow("held on this host");
   expect(() => b.ledger.relayWork("w", w1.incarnation, { runId: "r1", unitId: "u1", epoch: 1, action: "submit" })).toThrow("needs a branch");
+  // Not leased to this agent in the copy held here: nothing is logged.
+  const before = b.ledger.head("ws15")!.seq;
+  expect(() => b.ledger.relayWork("w", w1.incarnation, { runId: "r1", unitId: "u2", epoch: 1, action: "start" })).toThrow("is not leased to w@ws15");
+  expect(b.ledger.head("ws15")!.seq).toBe(before);
   b.ledger.relayWork("w", w1.incarnation, { runId: "r1", unitId: "u1", epoch: 1, action: "start" });
   // A wrong epoch is refused on the run's host and the refusal is an event there; the unit does not move.
   b.ledger.relayWork("w", w1.incarnation, { runId: "r1", unitId: "u1", epoch: 2, action: "heartbeat" });
@@ -139,17 +145,89 @@ test("the remote worker sees its lease, starts and submits through its own host'
   expect(events.slice(-3)).toEqual([["running", "w@ws15 via ws15#n"], ["remote_refused", "w@ws15 via ws15#n"], ["submitted", "w@ws15 via ws15#n"]]);
 });
 
+test("a work entry must name its holding host", () => {
+  expect(() => parseWork({ runId: "r1", unitId: "u1", agent: "w", incarnation: w1.incarnation, epoch: 1, action: "start" })).toThrow("names no holding host");
+  expect(parseWork({ holder: "ws4", runId: "r1", unitId: "u1", agent: "w", incarnation: w1.incarnation, epoch: 1, action: "start" }).holder).toBe("ws4");
+});
+
+test("a work entry addressed to another holder is ignored, and a refused submit keeps its branch and commit", async () => {
+  // A run with the same id on ws15, and an entry signed by ws15 naming ws15 as holder: ws4 must not apply it.
+  const before = a.swarm.inspect("r1").units.find((u) => u.id === "u1")!;
+  b.ledger.append("swarm.work", { holder: "ws15", runId: "r1", unitId: "u1", agent: "w", incarnation: w1.incarnation, epoch: 1, action: "heartbeat" });
+  await a.ledger.pullOnce();
+  const after = a.swarm.inspect("r1").units.find((u) => u.id === "u1")!;
+  expect(after.lease).toEqual(before.lease);
+  expect(a.swarm.events(0, 500, "r1").filter((e) => e.kind === "remote_refused").length).toBe(1);
+  // A submit for a unit already submitted is refused; the refusal records what was sent.
+  b.ledger.append("swarm.work", { holder: "ws4", runId: "r1", unitId: "u1", agent: "w", incarnation: w1.incarnation, epoch: 1, action: "submit", branch: "w/u1-late", commit: "d".repeat(40) });
+  await a.ledger.pullOnce();
+  const refused = a.swarm.events(0, 500, "r1").filter((e) => e.kind === "remote_refused").at(-1)!;
+  expect(JSON.parse(refused.detail)).toMatchObject({ action: "submit", epoch: 1, branch: "w/u1-late", commit: "d".repeat(40) });
+});
+
 test("a newer incarnation on the worker's host fences relays from the old one once the run's host copies it", async () => {
   a.swarm.assign(op, "r1", "u2", null, { agent: "w@ws15", incarnation: w1.incarnation, seconds: 600 });
+  await round(a); await round(b);
   const w2 = b.swarm.startIncarnation(op, "w");
-  b.ledger.mirrorSwarm((after, limit) => b.swarm.events(after, limit), 50, (runId) => b.swarm.snapshot(runId));
   // The old incarnation's token is refused on its own host already.
   expect(() => b.swarm.requireAgent({ kind: "agent", role: "worker", credential: { agent: "w", ...w1 } })).toThrow("not active");
-  // A relay made with it anyway (an old copy of the host) is refused where the run lives.
-  b.ledger.relayWork("w", w1.incarnation, { runId: "r1", unitId: "u2", epoch: 1, action: "start" });
+  // Before the new incarnation reaches this host's log, a relay with it is refused here, not sent to fail there.
+  expect(() => b.ledger.relayWork("w", w2.incarnation, { runId: "r1", unitId: "u2", epoch: 1, action: "start" })).toThrow("not in this host's log yet");
+  b.ledger.mirrorSwarm((after, limit) => b.swarm.events(after, limit), 50, (runId) => b.swarm.snapshot(runId));
+  // The old incarnation can no longer relay from this host either.
+  expect(() => b.ledger.relayWork("w", w1.incarnation, { runId: "r1", unitId: "u2", epoch: 1, action: "start" })).toThrow("not in this host's log yet");
+  // An entry with it anyway (an old copy of the host) is refused where the run lives.
+  b.ledger.append("swarm.work", { holder: "ws4", runId: "r1", unitId: "u2", agent: "w", incarnation: w1.incarnation, epoch: 1, action: "start" });
   await a.ledger.pullOnce();
   const u2 = a.swarm.inspect("r1").units.find((u) => u.id === "u2")!;
   expect(u2.state).toBe("leased");
   expect(a.swarm.events(0, 200, "r1").filter((e) => e.unitId === "u2").at(-1)).toMatchObject({ kind: "remote_refused", detail: expect.stringContaining("announced last") });
   expect(a.store.announcedIncarnation("ws15", "w")).toBe(w2.incarnation);
+});
+
+test("a run past a limit, or on a host not seen live, offers nothing", async () => {
+  expect(a.ledger.offers().runs.map((r) => r.runId)).toEqual(["r1"]);
+  // ws4 (the run's host) not seen live: its runs are not offered.
+  hidden.add("ws4");
+  expect(b.ledger.offers().runs).toEqual([]);
+  hidden.delete("ws4");
+  expect(b.ledger.offers().runs.map((r) => r.runId)).toEqual(["r1"]);
+  a.swarm.recordSpend(op, "r1", null, 11, "over");
+  await round(a); await round(b);
+  expect(a.ledger.offers().runs).toEqual([]);
+  expect(b.ledger.offers().runs).toEqual([]);
+});
+
+test("a submit after the lease expired still reaches the run's host, which refuses it and keeps branch and commit", async () => {
+  a.swarm.createRun(op, { runId: "r2", task: TASK, coordinator: "coord" });
+  const cc: SwarmCaller = { kind: "agent", role: "coordinator", credential: coord };
+  const epoch = a.swarm.claimCoordinator(cc, "r2", 600).run.coordinatorEpoch;
+  a.swarm.proposeDecomposition(cc, "r2", epoch, [{ id: "v1", title: "short lease", ownedPaths: ["v"], dependsOn: [], verify: "true" }]);
+  a.swarm.move(op, "r2", "approve_decomposition", null, "");
+  const inc = b.store.announcedIncarnation("ws15", "w")!;
+  a.swarm.assign(op, "r2", "v1", null, { agent: "w@ws15", incarnation: inc, seconds: 1 });
+  await Bun.sleep(1100);
+  a.swarm.sweep("r2");
+  await round(a); await round(b);
+  expect(b.ledger.assignedHere("w").some((x) => x.runId === "r2")).toBe(false);
+  // A heartbeat is refused here (no lease); a submit goes through so the result is not lost.
+  expect(() => b.ledger.relayWork("w", inc, { runId: "r2", unitId: "v1", epoch: 1, action: "heartbeat" })).toThrow("is not leased");
+  b.ledger.relayWork("w", inc, { runId: "r2", unitId: "v1", epoch: 1, action: "submit", branch: "w/v1", commit: C });
+  await a.ledger.pullOnce();
+  const v1 = a.swarm.inspect("r2").units[0]!;
+  expect(v1.state).toBe("outcome_unknown");
+  const ev = a.swarm.events(0, 500, "r2").filter((e) => e.kind === "remote_refused").at(-1)!;
+  expect(JSON.parse(ev.detail)).toMatchObject({ action: "submit", branch: "w/v1", commit: C });
+});
+
+test("work addressed to the host a run moved from is handled by the adopting host, not dropped", () => {
+  // A run created on ws15 and adopted by ws4 (the operator's move): ws4 answers work that names ws15.
+  b.swarm.createRun(op, { runId: "r3", task: TASK, coordinator: "coord15" });
+  a.swarm.adopt(op, b.swarm.snapshot("r3")!, "ws15", { issuedAt: new Date().toISOString(), sig: "s" }, "test move");
+  const before = a.swarm.events(0, 1000, "r3").length;
+  const w = { holder: "ws15", runId: "r3", unitId: "x1", agent: "w", incarnation: b.store.announcedIncarnation("ws15", "w")!, epoch: 1, action: "start" as const };
+  expect(a.swarm.applyRemoteWork("ws15", 9999, w)).toBe("refused");
+  expect(a.swarm.events(0, 1000, "r3").length).toBe(before + 1);
+  // Work naming some other host is still not ours.
+  expect(a.swarm.applyRemoteWork("ws15", 9999, { ...w, holder: "ws9" })).toBe("not_here");
 });

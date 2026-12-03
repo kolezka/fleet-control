@@ -1,4 +1,5 @@
 import { SQL } from "bun";
+import { readFileSync } from "node:fs";
 import { CentralAuth } from "./auth.ts";
 import type { Credential } from "./domain/identity.ts";
 import { CentralCommands } from "./data/commands.ts";
@@ -10,10 +11,10 @@ import { createHostSocketServer, type HostSocketData } from "./host-socket-serve
 import type { Server } from "bun";
 import { MeshReplicaStore } from "./data/mesh-replica.ts";
 import { meshReplica, type MeshReplica } from "./application/mesh-replica.ts";
-import { snapshotFetcher } from "../data/mesh-fetch.ts";
+import { parseAddressPins, snapshotFetcher } from "../data/mesh-fetch.ts";
 import { isKey } from "../domain/mesh.ts";
 
-type MeshConfig = { operatorKey: string; seeds: string[]; peerTokenFile: string; seconds: number };
+type MeshConfig = { operatorKey: string; seeds: string[]; peerTokenFile: string; seconds: number; pins: Map<string, string>; caFile?: string };
 type Config = { databaseUrl: string; credentialsFile: string; hostname: "127.0.0.1"; port: number; tls?: { certFile: string; keyFile: string }; mesh?: MeshConfig };
 
 // Central keeps a replica of the mesh logs only when all of these are set (spec 5.5); otherwise nothing changes.
@@ -28,7 +29,7 @@ export function centralMeshConfig(env: Record<string, string | undefined>): Mesh
   });
   const secondsText = env.CENTRAL_MESH_SYNC_SECONDS ?? "15";
   if (!/^\d+$/.test(secondsText) || Number(secondsText) < 5 || Number(secondsText) > 600) throw new Error("invalid central mesh sync seconds");
-  return { operatorKey: key, seeds: urls, peerTokenFile: tokenFile, seconds: Number(secondsText) };
+  return { operatorKey: key, seeds: urls, peerTokenFile: tokenFile, seconds: Number(secondsText), pins: parseAddressPins(env.CENTRAL_MESH_ADDRESSES), caFile: env.CENTRAL_MESH_CA?.trim() || undefined };
 }
 
 export function centralConfig(env: Record<string, string | undefined>): Config {
@@ -96,7 +97,8 @@ export async function startCentral(env: Record<string, string | undefined> = pro
       const store = new MeshReplicaStore(db);
       await store.initialize();
       const token = (await deps.readCredentials(config.mesh.peerTokenFile)).trim();
-      replica = meshReplica({ store, operatorKey: config.mesh.operatorKey, seeds: config.mesh.seeds, fetchJson: snapshotFetcher(token) });
+      if (!token) throw new Error("central mesh peer token file is empty");
+      replica = meshReplica({ store, operatorKey: config.mesh.operatorKey, seeds: config.mesh.seeds, fetchJson: snapshotFetcher(token, undefined, undefined, config.mesh.pins, config.mesh.caFile ? readFileSync(config.mesh.caFile, "utf8") : undefined) });
       const r = replica;
       let busy = false;
       const round = async () => {

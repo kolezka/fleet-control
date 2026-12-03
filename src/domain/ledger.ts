@@ -88,14 +88,15 @@ export function acceptRehome(signed: Signed<unknown>, operatorKey: string, host:
 // incarnation token and logs the request in its signed chain; the host holding the run applies it when it
 // copies the entry, as worker "agent@<signing host>" under the usual lease fencing. A refusal is logged there.
 export type WorkAction = "start" | "heartbeat" | "submit";
-export type WorkRelay = { runId: string; unitId: string; agent: string; incarnation: string; epoch: number; action: WorkAction; seconds?: number; branch?: string; commit?: string; evidence?: string };
+export type WorkRelay = { holder: string; runId: string; unitId: string; agent: string; incarnation: string; epoch: number; action: WorkAction; seconds?: number; branch?: string; commit?: string; evidence?: string };
 const ID80 = /^[A-Za-z0-9._-]{1,80}$/;
 const AGENT = /^[A-Za-z0-9._-]{1,64}$/;
 export function parseWork(v: unknown): WorkRelay {
   const w = v as Record<string, unknown> | null;
   if (!w || typeof w !== "object") throw new MeshError("invalid", "not a work request");
-  const extra = Object.keys(w).filter((k) => !["runId", "unitId", "agent", "incarnation", "epoch", "action", "seconds", "branch", "commit", "evidence"].includes(k));
+  const extra = Object.keys(w).filter((k) => !["holder", "runId", "unitId", "agent", "incarnation", "epoch", "action", "seconds", "branch", "commit", "evidence"].includes(k));
   if (extra.length) throw new MeshError("invalid", `work request has unknown fields: ${extra.join(", ")}`);
+  if (typeof w.holder !== "string" || !AGENT.test(w.holder)) throw new MeshError("invalid", "work request names no holding host");
   if (typeof w.runId !== "string" || !ID80.test(w.runId) || typeof w.unitId !== "string" || !ID80.test(w.unitId)) throw new MeshError("invalid", "work request run or unit id is not valid");
   if (typeof w.agent !== "string" || !AGENT.test(w.agent) || typeof w.incarnation !== "string" || w.incarnation.length < 1 || w.incarnation.length > 64) throw new MeshError("invalid", "work request agent or incarnation is not valid");
   if (typeof w.epoch !== "number" || !Number.isSafeInteger(w.epoch) || w.epoch < 1) throw new MeshError("invalid", "work request epoch must be a positive integer");

@@ -39,7 +39,7 @@ test("mesh replica routes answer the operator, refuse others, and say when the r
 test("the replica config is all or nothing, with a valid operator key and http(s) seeds", () => {
   const key = "S55jwoSDqrfh1Mhtn-rtiY-Tw64qLQMCOM4reOJy0UQ";
   expect(centralMeshConfig({})).toBeUndefined();
-  expect(centralMeshConfig({ CENTRAL_MESH_OPERATOR_KEY: key, CENTRAL_MESH_SEEDS: "http://100.64.0.6:4871/x, https://h:1", CENTRAL_MESH_PEER_TOKEN_FILE: "/t" })).toEqual({ operatorKey: key, seeds: ["http://100.64.0.6:4871/", "https://h:1/"], peerTokenFile: "/t", seconds: 15 });
+  expect(centralMeshConfig({ CENTRAL_MESH_OPERATOR_KEY: key, CENTRAL_MESH_SEEDS: "http://100.64.0.6:4871/x, https://h:1", CENTRAL_MESH_PEER_TOKEN_FILE: "/t" })).toEqual({ operatorKey: key, seeds: ["http://100.64.0.6:4871/", "https://h:1/"], peerTokenFile: "/t", seconds: 15, pins: new Map() });
   expect(() => centralMeshConfig({ CENTRAL_MESH_OPERATOR_KEY: key })).toThrow("together");
   expect(() => centralMeshConfig({ CENTRAL_MESH_OPERATOR_KEY: "short", CENTRAL_MESH_SEEDS: "http://a/", CENTRAL_MESH_PEER_TOKEN_FILE: "/t" })).toThrow("together");
   expect(() => centralMeshConfig({ CENTRAL_MESH_OPERATOR_KEY: key, CENTRAL_MESH_SEEDS: "ftp://a/", CENTRAL_MESH_PEER_TOKEN_FILE: "/t" })).toThrow("http(s)");
@@ -56,12 +56,19 @@ test("the inbox shows only runs waiting at a gate, skips copies moved away, and 
     run("ws4", 1, "2026-12-03T00:00:01.500Z", { id: "moved", state: "running" }),
     run("ws4", 2, "2026-12-03T00:00:04.000Z", { id: "plan", state: "awaiting_decomposition_gate" }),
     run("ws4", 3, "2026-12-03T00:00:05.000Z", { id: "busy", state: "running" }),
-    // Two unmoved copies (a move not copied yet): the newer snapshot wins, whichever host is read first.
-    run("ws15", 3, "2026-12-03T00:00:05.500Z", { id: "dup", state: "running" }),
-    run("ws4", 5, "2026-12-03T00:00:05.700Z", { id: "dup", state: "awaiting_approval" }),
+    // Two unmoved copies (a move not copied yet): the copy from the later move wins, as on the hosts, even
+    // when the other host's clock stamps its snapshot later.
+    run("ws15", 3, "2026-12-03T00:00:09.500Z", { id: "dup", state: "running", move: { issuedAt: "2026-12-03T00:00:00.000Z", sig: "a" } }),
+    run("ws4", 5, "2026-12-03T00:00:05.700Z", { id: "dup", state: "awaiting_approval", move: { issuedAt: "2026-12-03T00:00:03.000Z", sig: "b" } }),
   ];
   const r = meshReplica({ store: { ofType: async () => docs } as never, operatorKey: "", seeds: [], fetchJson: async () => null });
   expect((await r.inbox()).map((i) => [i.runId, i.host, i.state])).toEqual([["plan", "ws4", "awaiting_decomposition_gate"], ["dup", "ws4", "awaiting_approval"]]);
   docs.push(run("ws4", 4, "2026-12-03T00:00:06.000Z", { id: "moved", state: "awaiting_approval" }));
   expect((await r.inbox()).map((i) => [i.runId, i.host, i.seq])).toEqual([["plan", "ws4", 2], ["dup", "ws4", 5], ["moved", "ws4", 4]]);
+  // Neither copy moved (same id on two hosts): the newer snapshot decides, not the order hosts are read in.
+  docs.push(run("ws15", 4, "2026-12-03T00:00:08.000Z", { id: "twin", state: "awaiting_approval" }));
+  docs.push(run("ws4", 6, "2026-12-03T00:00:07.000Z", { id: "twin", state: "running" }));
+  expect((await r.inbox()).find((i) => i.runId === "twin")?.host).toBe("ws15");
+  docs.splice(-2, 2, run("ws15", 4, "2026-12-03T00:00:07.000Z", { id: "twin", state: "awaiting_approval" }), run("ws4", 6, "2026-12-03T00:00:08.000Z", { id: "twin", state: "running" }));
+  expect((await r.inbox()).find((i) => i.runId === "twin")).toBeUndefined();
 });

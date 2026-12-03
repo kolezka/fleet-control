@@ -138,6 +138,26 @@ export function acceptMembership(current: Membership | null, signed: Signed<unkn
   return next;
 }
 
+// Every host's whole log must stay checkable: a host may leave only to `retired`, and every key it signed with
+// (current or earlier) must still be listed for it, so entries copied before the change can still be verified.
+// The operator tool enforces this before signing; hosts do not, so the operator can still revoke a key outright
+// (for example one that signed forged entries), knowingly making that host's older entries uncheckable.
+export function checkSuccession(current: Membership, next: Membership): void {
+  const keysOf = (m: Membership, name: string): string[] | null => {
+    const h = m.hosts.find((x) => x.name === name);
+    if (h) return [h.key, ...(h.history ?? []).map((s) => s.key)];
+    const r = m.retired?.find((x) => x.name === name);
+    return r ? r.history.map((s) => s.key) : null;
+  };
+  for (const name of [...current.hosts.map((h) => h.name), ...(current.retired ?? []).map((r) => r.name)]) {
+    const before = keysOf(current, name)!;
+    const after = keysOf(next, name);
+    if (!after) throw new MeshError("invalid", `membership v${next.version} drops ${name}; list it under retired with its keys`);
+    const lost = before.filter((k) => !after.includes(k));
+    if (lost.length) throw new MeshError("invalid", `membership v${next.version} drops key ${lost[0]!.slice(0, 8)}… of ${name}; keep it in history`);
+  }
+}
+
 export function parseCapability(v: unknown): Capability {
   const c = v as Record<string, unknown> | null;
   if (!c || c.kind !== "capability") throw new MeshError("invalid", "not a capability descriptor");

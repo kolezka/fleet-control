@@ -11,6 +11,8 @@ export type MeshSettings = {
   maxAgents: number;
   gossipSeconds: number;
   seeds: string[]; // service URLs to pull from while this host holds no membership
+  addressPins: string | undefined; // FLEET_CONTROL_MESH_ADDRESSES, parsed by the fetcher (name=IP,...)
+  caFile: string | undefined; // FLEET_CONTROL_MESH_CA: PEM file of extra CAs trusted for members' certificates
 };
 
 const list = (v: string | undefined) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -35,5 +37,5 @@ export function meshSettingsFromEnv(env: Record<string, string | undefined>): Me
     return u.origin + "/";
   });
   const peerTokenFile = env.FLEET_CONTROL_MESH_PEER_TOKEN_FILE?.trim() || null;
-  return { name, keyFile, operatorKey, peerTokenFile, harnesses: list(env.FLEET_CONTROL_MESH_HARNESSES), models: list(env.FLEET_CONTROL_MESH_MODELS), maxAgents, gossipSeconds, seeds };
+  return { name, keyFile, operatorKey, peerTokenFile, harnesses: list(env.FLEET_CONTROL_MESH_HARNESSES), models: list(env.FLEET_CONTROL_MESH_MODELS), maxAgents, gossipSeconds, seeds, addressPins: env.FLEET_CONTROL_MESH_ADDRESSES?.trim() || undefined, caFile: env.FLEET_CONTROL_MESH_CA?.trim() || undefined };
 }

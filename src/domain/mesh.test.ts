@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { acceptCapability, acceptMembership, canonicalJson, hostStatuses, isKey, isSig, keptDescriptors, MeshError, parseMembership, type Capability, type Membership, type Signed } from "./mesh.ts";
+import { acceptCapability, acceptMembership, canonicalJson, checkSuccession, hostStatuses, isKey, isSig, keptDescriptors, MeshError, parseMembership, type Capability, type Membership, type Signed } from "./mesh.ts";
 
 // Keys must end in a character whose low 2 bits are zero; "A" does.
 const key = (c: string) => c.repeat(42) + "A";
@@ -106,4 +106,23 @@ test("key history and retired hosts are checked: rising spans, up to 16, one own
   expect(parse([ws15], [{ name: "ws15", history: [{ key: C, untilSeq: 1 }] }])).toBe("invalid");
   expect(parse([ws15], [{ name: "ws20", history: [] }])).toBe("invalid");
   expect(parse([ws15], [{ name: "ws20", history: [{ key: C, untilSeq: 1 }] }])).toBe("ok");
+});
+
+test("the succession rule keeps every host's keys: a host leaves only to retired, a changed key stays as history", () => {
+  const m1 = acceptMembership(null, signed(members(1), OP), OP);
+  const C = key("c");
+  // ws15 dropped outright: refused.
+  expect(() => checkSuccession(m1, parseMembership(members(2, [{ name: "ws4", key: A, url: "https://192.168.50.4:8443/" }])))).toThrow("drops ws15");
+  // ws15 re-keyed without history: refused.
+  expect(() => checkSuccession(m1, parseMembership(members(2, [{ name: "ws4", key: A, url: "https://192.168.50.4:8443/" }, { name: "ws15", key: C, url: "http://192.168.50.15:8080/" }])))).toThrow("keep it in history");
+  // With history, and later retired with both keys: accepted.
+  const m2 = parseMembership(members(2, [{ name: "ws4", key: A, url: "https://192.168.50.4:8443/" }, { name: "ws15", key: C, url: "http://192.168.50.15:8080/", history: [{ key: B, untilSeq: 9 }] }]));
+  checkSuccession(m1, m2);
+  const retired = { ...members(3, [{ name: "ws4", key: A, url: "https://192.168.50.4:8443/" }]), retired: [{ name: "ws15", history: [{ key: B, untilSeq: 9 }, { key: C, untilSeq: 20 }] }] };
+  checkSuccession(m2, parseMembership(retired));
+  // Retired but missing the earlier key: refused.
+  const short = { ...members(3, [{ name: "ws4", key: A, url: "https://192.168.50.4:8443/" }]), retired: [{ name: "ws15", history: [{ key: C, untilSeq: 20 }] }] };
+  expect(() => checkSuccession(m2, parseMembership(short))).toThrow("keep it in history");
+  // Hosts still take a revoking membership from the operator.
+  expect(acceptMembership(m1, signed(members(2, [{ name: "ws4", key: A, url: "https://192.168.50.4:8443/" }]), OP), OP).hosts.length).toBe(1);
 });
