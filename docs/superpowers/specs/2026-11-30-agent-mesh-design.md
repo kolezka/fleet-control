@@ -178,6 +178,16 @@ Consequences for the design:
 - Section 5.1: gate decisions are signed only while the MacBook is online and unlocked. A keychain key cannot sign from a host, which matches invariant 5.
 - The limits are ceilings a run may not exceed, not spending authorization. Each paid run (phase 2 smoke, the first spiderfoottoe run) still needs its own approval.
 
+### 7.2 Owner answers (2026-12-03)
+
+| # | Question | Answer |
+|---|---|---|
+| 1 | Cross-family review while Codex is not logged in | Claude reviewers are accepted; reports say they are the same family |
+| 2 | Narrowed phase 6 (one owning host per run, operator-signed moves) | Build the rest: mesh-wide offers, advisory bids, workers on other hosts, central PostgreSQL as a replica peer |
+| 3 | Mesh on the installed services with a real operator key | Yes. The builder generates the key and keeps it in the keychain itself |
+
+The key is made on the Mac mini (`.4`), where this work runs, and kept in its login keychain. Section 7.1 named the MacBook. Moving the key there means copying it or making a new key and issuing a new membership.
+
 ## 8. Left to the builder
 
 Message encoding (JSON with detached Ed25519 signatures is the default), table layouts, gossip interval, descriptor TTL tuning, exact MCP tool shapes, and UI details within the existing tokens.
